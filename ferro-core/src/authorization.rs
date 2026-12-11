@@ -19,17 +19,23 @@ pub mod principal;
 pub(crate) mod runtime;
 pub mod surface;
 
-/// Query the Linux immutable-file append-only bit on an already opened file.
-/// The path must be validated by the caller before this descriptor is passed.
+/// Query the Linux append-only bit on an already opened regular file.
 #[cfg(target_os = "linux")]
 pub fn file_is_kernel_append_only(file: &std::fs::File) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
-    const FS_APPEND_FL: nix::libc::c_long = 0x0000_0020;
-    const FS_IOC_GETFLAGS: nix::libc::c_ulong = 0x8008_6601;
-    let mut flags: nix::libc::c_long = 0;
-    // SAFETY: the ioctl only writes one machine word to the valid pointer and
-    // operates on the caller's held regular-file descriptor.
-    let result = unsafe { nix::libc::ioctl(file.as_raw_fd(), FS_IOC_GETFLAGS as _, &mut flags) };
+    const FS_APPEND_FL: nix::libc::c_int = 0x0000_0020;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "append-only flags require a regular file",
+        ));
+    }
+    let mut flags: nix::libc::c_int = 0;
+    // SAFETY: FS_IOC_GETFLAGS writes a C int, even though the request encodes
+    // the size of a C long. The buffer and verified regular file stay live.
+    let result = unsafe {
+        nix::libc::ioctl(file.as_raw_fd(), nix::libc::FS_IOC_GETFLAGS, &mut flags as *mut _)
+    };
     if result != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -44,16 +50,9 @@ pub fn open_path_no_symlinks(
     flags: i32,
     mode: u32,
 ) -> std::io::Result<std::fs::File> {
-    use std::{ffi::CString, os::fd::FromRawFd, os::unix::ffi::OsStrExt};
-    #[repr(C)]
-    struct OpenHow {
-        flags: u64,
-        mode: u64,
-        resolve: u64,
-    }
-    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-    const RESOLVE_BENEATH: u64 = 0x08;
+    use nix::fcntl::{openat2, OFlag, OpenHow, ResolveFlag};
+    use nix::sys::stat::Mode;
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -65,28 +64,16 @@ pub fn open_path_no_symlinks(
     let name = CString::new(relative.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
     let root = std::fs::File::open("/")?;
-    use std::os::fd::AsRawFd;
-    let how = OpenHow {
-        flags: (flags | nix::libc::O_CLOEXEC) as u64,
-        mode: mode as u64,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
-    };
-    // SAFETY: all pointers reference initialized values for the duration of
-    // the openat2 syscall; a successful return transfers ownership of a new fd.
-    let fd = unsafe {
-        nix::libc::syscall(
-            nix::libc::SYS_openat2,
-            root.as_raw_fd(),
-            name.as_ptr(),
-            &how,
-            std::mem::size_of::<OpenHow>(),
-        ) as i32
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `fd` is a newly owned descriptor returned by openat2.
-    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    let how = OpenHow::new()
+        .flags(OFlag::from_bits_retain(flags) | OFlag::O_CLOEXEC)
+        .mode(Mode::from_bits_retain(mode))
+        .resolve(
+            ResolveFlag::RESOLVE_BENEATH
+                | ResolveFlag::RESOLVE_NO_SYMLINKS
+                | ResolveFlag::RESOLVE_NO_MAGICLINKS,
+        );
+    let fd = openat2(&root, name.as_c_str(), how)?;
+    Ok(std::fs::File::from(fd))
 }
 
 #[cfg(target_os = "linux")]
@@ -128,21 +115,16 @@ impl SecureDirectory {
     }
 
     pub fn open_file(&self, name: &str, flags: i32, mode: u32) -> std::io::Result<std::fs::File> {
-        use std::os::fd::{AsRawFd, FromRawFd};
+        use nix::fcntl::{openat, OFlag};
+        use nix::sys::stat::Mode;
         let name = Self::name(name)?;
-        // SAFETY: name and dirfd remain valid; success returns a newly owned fd.
-        let fd = unsafe {
-            nix::libc::openat(
-                self.directory.as_raw_fd(),
-                name.as_ptr(),
-                flags | nix::libc::O_CLOEXEC | nix::libc::O_NOFOLLOW,
-                mode,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        let fd = openat(
+            &self.directory,
+            name.as_c_str(),
+            OFlag::from_bits_retain(flags) | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
+            Mode::from_bits_retain(mode),
+        )?;
+        Ok(std::fs::File::from(fd))
     }
 
     pub fn read_bounded(&self, name: &str, maximum: u64) -> std::io::Result<Vec<u8>> {
@@ -183,7 +165,6 @@ impl SecureDirectory {
 
     pub fn write_atomic(&self, name: &str, bytes: &[u8], mode: u32) -> std::io::Result<()> {
         use std::io::Write;
-        use std::os::fd::AsRawFd;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let target = Self::name(name)?;
         let temporary_name = format!(
@@ -201,19 +182,14 @@ impl SecureDirectory {
             let _ = self.unlink(&temporary_name);
             return Err(error);
         }
-        // SAFETY: both names are valid and resolved relative to the retained dirfd.
-        let result = unsafe {
-            nix::libc::renameat(
-                self.directory.as_raw_fd(),
-                temporary.as_ptr(),
-                self.directory.as_raw_fd(),
-                target.as_ptr(),
-            )
-        };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
+        if let Err(error) = nix::fcntl::renameat(
+            &self.directory,
+            temporary.as_c_str(),
+            &self.directory,
+            target.as_c_str(),
+        ) {
             let _ = self.unlink(&temporary_name);
-            return Err(error);
+            return Err(error.into());
         }
         self.directory.sync_all()
     }
@@ -231,12 +207,9 @@ impl SecureDirectory {
     }
 
     pub fn unlink(&self, name: &str) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
+        use nix::unistd::{unlinkat, UnlinkatFlags};
         let name = Self::name(name)?;
-        let result = unsafe { nix::libc::unlinkat(self.directory.as_raw_fd(), name.as_ptr(), 0) };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        unlinkat(&self.directory, name.as_c_str(), UnlinkatFlags::NoRemoveDir)?;
         self.directory.sync_all()
     }
 }

@@ -367,23 +367,32 @@ mod tests {
     }
 
     #[test]
-    fn a_second_process_writer_is_rejected() {
+    fn a_second_writer_is_rejected() {
         let _guard = test_guard();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("delegations.json");
         let first = DelegationLedger::open(path.clone()).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "agent::delegation_ledger::tests::ledger_lock_probe",
-            ])
-            .env("FERROCRATE_LEDGER_LOCK_PROBE", &path)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::process::Command::new("/proc/self/exe")
+                .args([
+                    "--exact",
+                    "agent::delegation_ledger::tests::ledger_lock_probe",
+                ])
+                .env("FERROCRATE_LEDGER_LOCK_PROBE", &path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(matches!(
+            DelegationLedger::open(path),
+            Err(LedgerError::Locked)
+        ));
         drop(first);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn ledger_lock_probe() {
         let Some(path) = std::env::var_os("FERROCRATE_LEDGER_LOCK_PROBE") else {

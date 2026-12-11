@@ -333,7 +333,7 @@ mod tc {
     use core::mem;
     use network_types::{eth::EthHdr, ip::Ipv4Hdr, tcp::TcpHdr, udp::UdpHdr};
 
-    unsafe fn header_at<T>(ctx: &TcContext, offset: usize) -> Result<*mut T, PacketError> {
+    fn header_at<T>(ctx: &TcContext, offset: usize) -> Result<*mut T, PacketError> {
         let start = ctx.data();
         let end = ctx.data_end();
         let size = mem::size_of::<T>();
@@ -367,27 +367,21 @@ mod tc {
             let ethernet = ctx.load::<u8>(12).ok() == Some((ETHERTYPE_IPV4 >> 8) as u8)
                 && ctx.load::<u8>(13).ok() == Some(ETHERTYPE_IPV4 as u8);
             let ipv4_offset = if ethernet { 14 } else { 0 };
+            // The parser can read fragmented data. The fixed headers still
+            // need to fit in the linear head.
             if ethernet {
-                // SAFETY: header_at proves the complete network-types Ethernet layout is
-                // within the verifier-provided packet bounds before returning its pointer.
-                unsafe { header_at::<EthHdr>(ctx, 0)? };
+                header_at::<EthHdr>(ctx, 0)?;
             }
             let view = parse_with_link(packet_len, ipv4_offset, ethernet, |offset| {
                 byte_at(ctx, offset)
             })?;
-            // SAFETY: parse_with checked the dynamic IPv4 offset and header length;
-            // header_at additionally proves the fixed network-types layout is in bounds.
-            unsafe { header_at::<Ipv4Hdr>(ctx, view.ipv4_offset)? };
+            header_at::<Ipv4Hdr>(ctx, view.ipv4_offset)?;
             match view.transport {
                 super::TransportProtocol::Tcp => {
-                    // SAFETY: parse_with accepted TCP only after proving its minimum
-                    // header lies before packet_end; header_at repeats that typed proof.
-                    unsafe { header_at::<TcpHdr>(ctx, view.transport_offset)? };
+                    header_at::<TcpHdr>(ctx, view.transport_offset)?;
                 }
                 super::TransportProtocol::Udp => {
-                    // SAFETY: parse_with accepted UDP only after proving its complete
-                    // fixed header lies before packet_end; header_at repeats that proof.
-                    unsafe { header_at::<UdpHdr>(ctx, view.transport_offset)? };
+                    header_at::<UdpHdr>(ctx, view.transport_offset)?;
                 }
             }
             Ok(view)

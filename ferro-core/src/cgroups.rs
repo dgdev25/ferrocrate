@@ -763,19 +763,27 @@ mod tests {
 
     #[test]
     fn ai_enablement_matches_runtime_default_and_opt_out() {
-        let _guard = crate::test_support::acquire_env_lock();
-        let previous = std::env::var("FERROCRATE_AI").ok();
-        unsafe {
-            std::env::remove_var("FERROCRATE_AI");
+        const EXPECTED: &str = "FERROCRATE_CGROUP_AI_TEST_EXPECTED";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            assert_eq!(CgroupV2Manager::is_ai_enabled(), expected == "1");
+            return;
         }
-        assert!(CgroupV2Manager::is_ai_enabled());
-        unsafe {
-            std::env::set_var("FERROCRATE_AI", "0");
-        }
-        assert!(!CgroupV2Manager::is_ai_enabled());
-        match previous {
-            Some(value) => unsafe { std::env::set_var("FERROCRATE_AI", value) },
-            None => unsafe { std::env::remove_var("FERROCRATE_AI") },
+
+        // Procfs lets the child execute the running test binary directly.
+        for (value, expected) in [(None, "1"), (Some("0"), "0")] {
+            let mut child = std::process::Command::new("/proc/self/exe");
+            child
+                .args([
+                    "--exact",
+                    "cgroups::tests::ai_enablement_matches_runtime_default_and_opt_out",
+                ])
+                .env(EXPECTED, expected);
+            match value {
+                Some(value) => child.env("FERROCRATE_AI", value),
+                None => child.env_remove("FERROCRATE_AI"),
+            };
+            let status = child.status().expect("run isolated AI enablement test");
+            assert!(status.success(), "FERROCRATE_AI={value:?} failed: {status}");
         }
     }
 }

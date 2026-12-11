@@ -1,5 +1,8 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
+#[cfg(unix)]
+use std::fs::{File, OpenOptions};
+#[cfg(unix)]
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -215,8 +218,40 @@ impl WireGuardManager {
     }
 
     pub fn write_private_key(&self, interface: &str, key: &str) -> Result<PathBuf, WireGuardError> {
-        validate_key(key.trim())?;
-        self.write_private_file(interface, "key", key.trim())
+        let key = key.trim();
+        validate_key(key)?;
+        validate_interface_name(interface)
+            .map_err(|error| WireGuardError::InvalidInterface(error.to_string()))?;
+        #[cfg(unix)]
+        {
+            let directory = Path::new("/tmp");
+            let metadata = fs::metadata(directory)?;
+            if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o1000 == 0 {
+                return Err(WireGuardError::UnsafeKeyPath(directory.display().to_string()));
+            }
+
+            // Exclusive creation in the sticky directory protects the file name.
+            let mut random = [0; 16];
+            File::open("/dev/urandom")?.read_exact(&mut random)?;
+            let suffix = u128::from_ne_bytes(random);
+            let path = directory.join(format!("ferrocrate-{interface}-{suffix:032x}.key"));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            if let Err(error) = file.write_all(key.as_bytes()).and_then(|()| file.sync_all()) {
+                let _ = fs::remove_file(&path);
+                return Err(error.into());
+            }
+            Ok(path)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(WireGuardError::UnsafeKeyPath(
+                "WireGuard key creation requires a Unix host".to_string(),
+            ))
+        }
     }
 
     pub fn generate_private_key(&self, interface: &str) -> Result<PathBuf, WireGuardError> {
@@ -237,27 +272,6 @@ impl WireGuardManager {
             self.run_with_stdin(&["wg", "syncconf", &config.name, "/dev/stdin"], syncconf)?;
         }
         Ok(())
-    }
-
-    fn write_private_file(
-        &self,
-        interface: &str,
-        extension: &str,
-        contents: &str,
-    ) -> Result<PathBuf, WireGuardError> {
-        let path = std::env::temp_dir().join(format!(
-            "ferrocrate-{interface}-{}.{}",
-            std::process::id(),
-            extension
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&path)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        Ok(path)
     }
 
     fn run(&self, args: &[&str]) -> Result<String, WireGuardError> {

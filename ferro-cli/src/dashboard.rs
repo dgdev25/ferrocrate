@@ -25,6 +25,8 @@ const LOG_CHANNEL_CAPACITY: usize = 128;
 const LOG_READ_CHUNK_BYTES: usize = 8 * 1024;
 const PLACEHOLDER_MARKER: &str = "<!-- ferrocrate-dashboard-placeholder -->";
 const PLACEHOLDER_MESSAGE: &str = "The dashboard UI was not bundled in this build. Run `npm ci && npm run build` in apps/ferro-desktop-ui, then rebuild ferro-cli.";
+// Linux resolves this procfs link to the running CLI when the child execs it.
+const CLI_EXECUTABLE: &str = "/proc/self/exe";
 
 #[derive(RustEmbed)]
 #[folder = "$OUT_DIR/ferrocrate-dashboard-dist"]
@@ -131,14 +133,6 @@ fn runtime_socket() -> Option<PathBuf> {
         .map(|path| path.join("ferrocrate.sock"))
 }
 
-fn sibling_binary(name: &str) -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|parent| parent.join(name)))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from(name))
-}
-
 fn ensure_daemon() -> Result<OwnedDaemon, String> {
     let socket = runtime_socket().ok_or_else(|| {
         "FERROCRATE_RUNTIME_DIR or XDG_RUNTIME_DIR is required for the dashboard".to_string()
@@ -146,7 +140,7 @@ fn ensure_daemon() -> Result<OwnedDaemon, String> {
     if socket.exists() {
         return Ok(OwnedDaemon { child: None });
     }
-    let mut child = Command::new(sibling_binary("ferro-cli"))
+    let mut child = Command::new(CLI_EXECUTABLE)
         .arg("daemon")
         .arg("--docker-compat")
         .arg("--socket")
@@ -339,7 +333,7 @@ fn command_result(output: Output) -> Value {
 }
 
 fn desktop_command(args: &[String], stdin: Option<&[u8]>) -> Result<Output, String> {
-    let mut command = Command::new(sibling_binary("ferro-cli"));
+    let mut command = Command::new(CLI_EXECUTABLE);
     command.args(args);
     if stdin.is_some() {
         command.stdin(Stdio::piped());
@@ -527,7 +521,7 @@ impl ProcessDispatcher {
         if slot.is_some() {
             return Err("a container log stream is already active".to_string());
         }
-        let mut child = Command::new(sibling_binary("ferro-cli"))
+        let mut child = Command::new(CLI_EXECUTABLE)
             .arg("logs")
             .arg(target)
             .args(["--follow", "--format", "text"])

@@ -24,10 +24,10 @@ jobs:
       FERROCRATE_ROOTLESS_TEST_USER: ${{ vars.FERROCRATE_ROOTLESS_TEST_USER }}
       FERROCRATE_CANDIDATE_EVIDENCE_ROOT: ${{ vars.FERROCRATE_CANDIDATE_EVIDENCE_ROOT }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with: { node-version: 22 }
       - run: npm ci --prefix apps/ferro-desktop-ui
       - name: Qualify this exact tag
@@ -56,13 +56,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
       - name: Toolchain present (self-hosted)
         shell: bash
         run: rustup show && rustup target add ${{ matrix.target }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with: { node-version: 22 }
       - name: Frontend for the embedded dashboard
         shell: bash
@@ -70,7 +70,7 @@ jobs:
       - name: Build archive, checksum, provenance, and Linux deb
         shell: bash
         run: bash scripts/build-release-artifacts.sh --version "$GITHUB_REF_NAME" --target-os '${{ matrix.target_os }}' --target-arch '${{ matrix.arch }}'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-${{ matrix.target }}
           retention-days: 7
@@ -87,13 +87,13 @@ jobs:
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       TAURI_UPDATER_PUBLIC_KEY: ${{ secrets.TAURI_UPDATER_PUBLIC_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
       - name: Toolchain present (self-hosted)
         shell: bash
         run: rustup show && cargo clippy --version
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with: { node-version: 22 }
       - name: Linux build deps present (self-hosted)
         shell: bash
@@ -110,7 +110,7 @@ jobs:
         env: { FERROCRATE_SECRET_CANARY: ferrocrate-secret-canary-4815162342 }
         run: '! grep -R -a -F "$FERROCRATE_SECRET_CANARY" apps/ferro-desktop-ui/src-tauri/target/release/bundle'
       - run: bash scripts/test-package-linux.sh apps/ferro-desktop-ui/src-tauri/target/release/bundle
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-linux
           retention-days: 7
@@ -140,13 +140,13 @@ jobs:
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       TAURI_UPDATER_PUBLIC_KEY: ${{ secrets.TAURI_UPDATER_PUBLIC_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
       - name: Toolchain present (self-hosted)
         shell: bash
         run: rustup show && rustup target add ${{ matrix.target }} && cargo clippy --version
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with: { node-version: 22 }
       - run: npm ci
         working-directory: apps/ferro-desktop-ui
@@ -183,7 +183,7 @@ jobs:
           tar -C "$app_dir" -czf "$app_dir/FerroCrate_Desktop_${{ matrix.arch }}.app.tar.gz" 'FerroCrate Desktop.app'
           npm exec --prefix apps/ferro-desktop-ui --no -- tauri signer sign "$app_dir/FerroCrate_Desktop_${{ matrix.arch }}.app.tar.gz"
       - run: bash scripts/test-package-macos.sh apps/ferro-desktop-ui/src-tauri/target/${{ matrix.target }}/release/bundle/dmg
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-macos-${{ matrix.arch }}
           retention-days: 7
@@ -198,13 +198,13 @@ jobs:
     environment: release
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
       - name: Toolchain present (self-hosted)
         shell: bash
         run: rustup show && cargo clippy --version
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with: { node-version: 22 }
       - run: npm ci
         working-directory: apps/ferro-desktop-ui
@@ -241,7 +241,7 @@ jobs:
           }
       - shell: bash
         run: bash scripts/test-package-windows.sh apps/ferro-desktop-ui/src-tauri/target/release/bundle
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-windows
           retention-days: 7
@@ -262,20 +262,20 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with: { node-version: 22 }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with: { path: release-artifacts }
       - name: Checksums
         run: find release-artifacts -type f ! -name '*.sha256' -exec sha256sum {} + > release-artifacts/SHA256SUMS
       - name: Updater manifest
         run: node scripts/build-updater-manifest.mjs --dir release-artifacts --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --version "${GITHUB_REF_NAME#v}" --out release-artifacts/latest.json
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with: { subject-path: 'release-artifacts/**' }
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             release-artifacts/**/*

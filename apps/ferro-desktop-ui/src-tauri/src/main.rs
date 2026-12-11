@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -3427,22 +3428,28 @@ struct WebModeOptions {
 fn parse_web_mode<I, S>(args: I) -> Result<Option<WebModeOptions>, String>
 where
     I: IntoIterator<Item = S>,
-    S: Into<String>,
+    S: Into<OsString>,
 {
-    let mut args = args.into_iter().map(Into::into);
-    let _program = args.next();
+    let mut args = args.into_iter().skip(1).map(|argument| {
+        let argument: OsString = argument.into();
+        argument
+            .into_string()
+            .map_err(|_| "command-line arguments must be valid UTF-8".to_string())
+    });
     let mut web = false;
     let mut insecure_bind = false;
     let mut listen = "127.0.0.1:4190"
         .parse::<SocketAddr>()
         .expect("default bind");
     while let Some(argument) = args.next() {
+        let argument = argument?;
         match argument.as_str() {
             "--web" => web = true,
             "--insecure-bind" => insecure_bind = true,
             "--listen" => {
                 let value = args
                     .next()
+                    .transpose()?
                     .ok_or_else(|| "--listen requires an IP:PORT value".to_string())?;
                 listen = value
                     .parse()
@@ -3474,7 +3481,9 @@ fn main() {
         eprintln!("ferro-desktop-ui: {error}");
         std::process::exit(2);
     }
-    let web_mode = match parse_web_mode(std::env::args()) {
+    // The parser skips argv[0], validates UTF-8 and socket addresses, and requires
+    // an explicit opt-in for non-loopback binds.
+    let web_mode = match parse_web_mode(std::env::args_os()) {
         Ok(mode) => mode,
         Err(error) => {
             eprintln!("ferro-desktop-ui: {error}");

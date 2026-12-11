@@ -42,4 +42,4 @@ for (const name of ["ferrocrate", "ferro-desktop-sidecar"]) {
   }
 }
 
-console.log(`validated real Ferrocrate bundle sidecars for ${target}`);
+process.stdout.write(`validated real Ferrocrate bundle sidecars for ${target}\n`);

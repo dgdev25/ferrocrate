@@ -2,7 +2,15 @@ use std::env;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let raw_args = env::args().skip(1).collect::<Vec<_>>();
+    // Discard argv[0]. Dispatch uses the first UTF-8 argument after it.
+    let raw_args = env::args_os()
+        .skip(1)
+        .map(|argument| {
+            argument
+                .into_string()
+                .map_err(|_| "command-line arguments must be valid UTF-8")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if raw_args.first().map(String::as_str) == Some("__ferrocrate_mapped_bwrap") {
         match ferro_core::runtime::run_mapped_bwrap_launcher(&raw_args[1..]) {
             Ok(code) => std::process::exit(code),

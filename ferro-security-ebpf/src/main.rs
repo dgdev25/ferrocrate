@@ -32,7 +32,7 @@ mod producer {
         record[..7].copy_from_slice(b"syscall");
         let pid = (bpf_get_current_pid_tgid() as u32).to_le_bytes();
         let uid = (bpf_get_current_uid_gid() as u32).to_le_bytes();
-        // SAFETY: bpf_ktime_get_ns takes no pointers and returns a scalar.
+        // SAFETY: Tracepoint programs can call bpf_ktime_get_ns, which takes no arguments and returns a u64.
         let timestamp = unsafe { bpf_ktime_get_ns() }.to_le_bytes();
         let offset = EVENT_NAME_BYTES;
         record[offset..offset + 4].copy_from_slice(&pid);

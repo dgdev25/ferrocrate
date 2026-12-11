@@ -1093,9 +1093,7 @@ fn maybe_kill_after_checkpoint(phase: NetworkLifecyclePhase) {
         return;
     }
     eprintln!("test fault injection: killing after {phase:?}");
-    unsafe {
-        nix::libc::kill(nix::libc::getpid(), nix::libc::SIGKILL);
-    }
+    let _ = nix::sys::signal::kill(nix::unistd::getpid(), nix::sys::signal::Signal::SIGKILL);
 }
 
 // ---------------------------------------------------------------------------

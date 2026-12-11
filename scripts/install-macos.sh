@@ -411,8 +411,22 @@ ensure_homebrew() {
     return
   fi
   echo "homebrew not found, installing..."
-  NONINTERACTIVE=1 /bin/bash -c \
-    "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  (
+    installer_dir="$(mktemp -d)" || exit 1
+    trap 'rm -rf "$installer_dir"' EXIT
+
+    # Keep the Homebrew commit and installer checksum in sync when updating.
+    installer_url="https://raw.githubusercontent.com/Homebrew/install/7a133dcc74051ee4efc79467ed215dfedf45aea2/install.sh"
+    installer_sha256="12479a24be3f5307eecac7cde670fad7118640f031229e964f544b1367b52a41"
+    curl --disable --fail --silent --show-error --proto '=https' \
+      --output "$installer_dir/install.sh" "$installer_url" || exit 1
+    installer_digest="$(shasum -a 256 < "$installer_dir/install.sh")" || exit 1
+    if [[ "${installer_digest%% *}" != "$installer_sha256" ]]; then
+      echo "Homebrew installer checksum mismatch" >&2
+      exit 1
+    fi
+    NONINTERACTIVE=1 /bin/bash "$installer_dir/install.sh"
+  ) || return 1
   if [[ -x /opt/homebrew/bin/brew ]]; then
     eval "$(/opt/homebrew/bin/brew shellenv)"
   elif [[ -x /usr/local/bin/brew ]]; then

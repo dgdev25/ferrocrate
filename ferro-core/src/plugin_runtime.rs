@@ -2,11 +2,10 @@
 //!
 //! This layer is intentionally narrow: it verifies an admitted manifest and
 //! detached signature before launching the declared executable, bounds the
-//! wall-clock lifetime and captured output, and kills timed-out children. A
-//! deployment that needs memory/PID isolation must additionally place the
-//! applies the manifest's address-space limit through the host's `prlimit`
-//! helper where available. Process-count limits and descendant-wide
-//! isolation still require a dedicated cgroup/sandbox at deployment time.
+//! wall-clock lifetime and captured output, and kills timed-out children.
+//! The host's trusted `prlimit` helper applies the manifest's address-space
+//! limit before launch. Process-count limits and descendant-wide isolation
+//! still require a dedicated cgroup/sandbox at deployment time.
 
 use crate::plugin_contract::{verify_plugin_signature, PluginManifest};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -295,13 +294,10 @@ fn plugin_command(
     manifest: &PluginManifest,
     args: &[String],
 ) -> Result<Command, PluginExecutionError> {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(target_os = "linux")]
     {
-        // `pre_exec` cannot be used here because ferrocrate forbids unsafe
-        // code. util-linux's prlimit provides an RLIMIT_AS boundary without
-        // shell interpretation or interpolation. RLIMIT_NPROC is per-user on
-        // Linux (not per-plugin), so it cannot safely represent the manifest's
-        // process budget; deployment cgroups enforce that budget instead.
+        // prlimit applies RLIMIT_AS before executing the plugin. RLIMIT_NPROC
+        // is per-user on Linux, so cgroups enforce the per-plugin process budget.
         let prlimit = crate::rootless::trusted_executable_path("prlimit").ok_or_else(|| {
             PluginExecutionError::ResourceLimits(
                 "trusted root-owned prlimit executable is unavailable".to_string(),
@@ -313,37 +309,6 @@ fn plugin_command(
             .arg("--")
             .arg(&manifest.entrypoint)
             .args(args);
-        Ok(command)
-    }
-
-    #[cfg(all(target_os = "linux", not(target_env = "gnu")))]
-    {
-        use std::os::unix::process::CommandExt;
-
-        let memory_bytes: nix::libc::rlim_t =
-            manifest.limits.memory_bytes.try_into().map_err(|_| {
-                PluginExecutionError::ResourceLimits(
-                    "plugin address-space limit exceeds the platform range".to_string(),
-                )
-            })?;
-        let mut command = Command::new(&manifest.entrypoint);
-        command.args(args);
-        // Alpine does not ship util-linux's `prlimit` by default. Apply the
-        // same per-process RLIMIT_AS boundary in the post-fork child instead.
-        // SAFETY: setrlimit is async-signal-safe, and the closure captures
-        // only a copied integer used to initialize a stack-local `rlimit`.
-        unsafe {
-            command.pre_exec(move || {
-                let limit = nix::libc::rlimit {
-                    rlim_cur: memory_bytes,
-                    rlim_max: memory_bytes,
-                };
-                if nix::libc::setrlimit(nix::libc::RLIMIT_AS, &limit) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
         Ok(command)
     }
 

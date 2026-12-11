@@ -115,13 +115,13 @@ mod bpf_program {
             Action::Redirect => {
                 let redirect_result = match decision.ifindex {
                     Some(ifindex) if ifindex != 0 => {
-                        // SAFETY: bpf_redirect consumes only the validated ifindex
-                        // scalar and zero flags; it dereferences no Rust pointer.
                         let flags = if decision.redirect_ingress {
                             BPF_F_INGRESS
                         } else {
                             0
                         };
+                        // SAFETY: The TC helper takes a nonzero interface index and
+                        // either zero or BPF_F_INGRESS. Both arguments are scalars.
                         unsafe { bpf_redirect(ifindex, flags) as i32 }
                     }
                     _ => TC_ACT_SHOT,

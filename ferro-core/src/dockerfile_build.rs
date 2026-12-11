@@ -29,14 +29,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::ffi::CString;
 use std::fs;
 use std::fs::File;
 use std::io::{self, Read, Write};
-#[cfg(target_os = "linux")]
-use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
@@ -188,11 +187,20 @@ fn next_free_loop_device() -> io::Result<u32> {
         .read(true)
         .write(true)
         .open("/dev/loop-control")?;
-    const LOOP_CTL_GET_FREE: nix::libc::c_ulong = 0x4C82;
-    let result = unsafe { nix::libc::ioctl(control.as_raw_fd(), LOOP_CTL_GET_FREE) };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
+    let metadata = control.metadata()?;
+    if !metadata.file_type().is_char_device() || metadata.rdev() != nix::sys::stat::makedev(10, 237) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "/dev/loop-control is not a loop control device",
+        ));
     }
+    const LOOP_CTL_GET_FREE: nix::libc::Ioctl = 0x4C82;
+    // SAFETY: this request takes no pointer argument. The verified loop-control
+    // device stays open and the unused variadic argument is zero.
+    let result = unsafe {
+        nix::libc::ioctl(control.as_raw_fd(), LOOP_CTL_GET_FREE, 0 as nix::libc::c_ulong)
+    };
+    let result = nix::errno::Errno::result(result)?;
     u32::try_from(result).map_err(|_| io::Error::other("free loop device id exceeds u32"))
 }
 
@@ -6388,11 +6396,12 @@ fn run_stage_commands(
             }
             cmd.arg("--").args(&run.args);
         }
-        // SAFETY: pre_exec runs in the child process between fork and exec to install
-        // sandboxing primitives that must be process-local (namespaces/seccomp/chroot).
+        cmd.process_group(0);
+        // The sandbox must be installed in the forked child before the build
+        // command starts. Use direct writes for child diagnostics because a
+        // different parent thread could have held the logger lock at fork.
         unsafe {
             cmd.pre_exec(move || {
-                create_build_process_group()?;
                 if let Some(cgroup) = child_cgroup.as_ref() {
                     fs::write(cgroup.join("cgroup.procs"), std::process::id().to_string())
                         .map_err(|err| io::Error::new(err.kind(), format!(
@@ -6512,7 +6521,10 @@ fn run_stage_commands(
                         if err.raw_os_error() == Some(nix::libc::EINVAL)
                             || err.raw_os_error() == Some(nix::libc::EPERM)
                         {
-                            log::warn!("build pre_exec ignoring no_new_privs error: {err}");
+                            let _ = nix::unistd::write(
+                                io::stderr(),
+                                b"build pre_exec: no_new_privs unavailable, continuing\n",
+                            );
                         } else {
                             return Err(io::Error::new(
                                 err.kind(),
@@ -6531,9 +6543,9 @@ fn run_stage_commands(
                             let invalid_arg = err_text.contains("Invalid argument")
                                 || err_text.contains("invalid argument");
                             if invalid_arg {
-                                log::warn!(
-                                    "build pre_exec seccomp apply failed, continuing without seccomp: {}",
-                                    err
+                                let _ = nix::unistd::write(
+                                    io::stderr(),
+                                    b"build pre_exec: seccomp apply failed, continuing without seccomp\n",
                                 );
                             } else {
                                 return Err(io::Error::other(format!(
@@ -6543,11 +6555,8 @@ fn run_stage_commands(
                         }
                     }
                 }
-                apply_build_limits(&child_limits).map_err(|err| {
+                apply_build_limits(&child_limits, &child_ulimits).map_err(|err| {
                     io::Error::new(err.kind(), format!("build pre_exec apply limits: {err}"))
-                })?;
-                apply_dockerfile_ulimits(&child_ulimits).map_err(|err| {
-                    io::Error::new(err.kind(), format!("build pre_exec apply ulimits: {err}"))
                 })?;
                 Ok(())
             });
@@ -7120,31 +7129,6 @@ fn parse_buildkit_byte_size(name: &str, value: &str) -> Result<u64, DockerfileBu
         .ok_or_else(|| DockerfileBuildError::Invalid(format!("{name} byte size overflows u64")))
 }
 
-fn apply_build_limits(limits: &BuildLimits) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        if let Some(bytes) = limits.memory_bytes {
-            let limit = nix::libc::rlimit {
-                rlim_cur: bytes,
-                rlim_max: bytes,
-            };
-            if unsafe { nix::libc::setrlimit(nix::libc::RLIMIT_AS, &limit) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        if let Some(seconds) = limits.cpu_seconds {
-            let limit = nix::libc::rlimit {
-                rlim_cur: seconds,
-                rlim_max: seconds,
-            };
-            if unsafe { nix::libc::setrlimit(nix::libc::RLIMIT_CPU, &limit) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-    }
-    Ok(())
-}
-
 fn reject_cache_symlinks(path: &Path) -> Result<(), DockerfileBuildError> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
@@ -7247,12 +7231,6 @@ fn setup_build_namespace_root(isolate_network: bool, isolate_cgroup: bool) -> io
     }
     unshare(flags).map_err(|err| io::Error::other(err.to_string()))?;
     make_mount_namespace_private()
-}
-
-#[cfg(unix)]
-fn create_build_process_group() -> io::Result<()> {
-    let process = nix::unistd::Pid::from_raw(0);
-    nix::unistd::setpgid(process, process).map_err(|error| io::Error::other(error.to_string()))
 }
 
 #[cfg(unix)]
@@ -7407,7 +7385,29 @@ fn prepare_build_run_cgroup(
     }
 }
 
-fn apply_dockerfile_ulimits(ulimits: &[DockerfileUlimit]) -> io::Result<()> {
+fn apply_build_limits(limits: &BuildLimits, ulimits: &[DockerfileUlimit]) -> io::Result<()> {
+    use nix::libc::{self, rlim_t};
+
+    let set_limit = |resource, soft, hard| {
+        let raw = libc::rlimit {
+            rlim_cur: soft,
+            rlim_max: hard,
+        };
+        // SAFETY: resource is a libc RLIMIT constant and raw is initialized
+        // and remains live for the duration of the call.
+        let result = unsafe { libc::setrlimit(resource, &raw) };
+        nix::errno::Errno::result(result).map(drop).map_err(io::Error::from)
+    };
+    if let Some(bytes) = limits.memory_bytes {
+        let bytes = rlim_t::try_from(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "memory limit out of range"))?;
+        set_limit(libc::RLIMIT_AS, bytes, bytes)?;
+    }
+    if let Some(seconds) = limits.cpu_seconds {
+        let seconds = rlim_t::try_from(seconds)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "CPU limit out of range"))?;
+        set_limit(libc::RLIMIT_CPU, seconds, seconds)?;
+    }
     for limit in ulimits {
         let resource = match limit.name.as_str() {
             "core" => nix::libc::RLIMIT_CORE,
@@ -7438,15 +7438,7 @@ fn apply_dockerfile_ulimits(ulimits: &[DockerfileUlimit]) -> io::Result<()> {
                 ))
             }
         };
-        let raw = nix::libc::rlimit {
-            rlim_cur: limit.soft as nix::libc::rlim_t,
-            rlim_max: limit.hard as nix::libc::rlim_t,
-        };
-        // SAFETY: `raw` is fully initialized and `resource` is one of libc's
-        // platform constants. This runs in the child immediately before exec.
-        if unsafe { nix::libc::setrlimit(resource, &raw) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        set_limit(resource, limit.soft as rlim_t, limit.hard as rlim_t)?;
     }
     Ok(())
 }
@@ -7468,12 +7460,7 @@ fn make_mount_namespace_private() -> io::Result<()> {
 }
 
 fn enter_build_rootfs(rootfs: &Path, workdir: Option<&str>) -> io::Result<()> {
-    let path = CString::new(rootfs.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "rootfs path contains NUL"))?;
-    let rc = unsafe { nix::libc::chroot(path.as_ptr()) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    nix::unistd::chroot(rootfs)?;
     let target = match workdir {
         Some(dir) if !dir.trim().is_empty() => {
             if dir.starts_with('/') {
@@ -7504,19 +7491,7 @@ fn apply_build_identity(user: Option<&str>) -> io::Result<()> {
 }
 
 fn set_no_new_privileges() -> io::Result<()> {
-    let rc = unsafe {
-        nix::libc::prctl(
-            nix::libc::PR_SET_NO_NEW_PRIVS,
-            1 as nix::libc::c_ulong,
-            0 as nix::libc::c_ulong,
-            0 as nix::libc::c_ulong,
-            0 as nix::libc::c_ulong,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    nix::sys::prctl::set_no_new_privs().map_err(io::Error::from)
 }
 fn parse_duration_to_nanos(value: &str) -> Option<u64> {
     let trimmed = value.trim();
@@ -12406,10 +12381,8 @@ mod tests {
         let mut command = std::process::Command::new("/bin/sh");
         command
             .args(["-c", "sleep 30 &"])
+            .process_group(0)
             .stdout(std::process::Stdio::piped());
-        unsafe {
-            command.pre_exec(super::create_build_process_group);
-        }
         let mut child = command.spawn().expect("spawn process-group probe");
         let mut output = child.stdout.take().expect("captured stdout");
         child

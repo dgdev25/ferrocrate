@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     net::SocketAddr,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -30,8 +31,10 @@ use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    if std::env::args().nth(1).as_deref() == Some("fleet-ui") {
-        return run_fleet_ui().await;
+    // Discard argv[0]. The remaining arguments select a command and its options.
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next().is_some_and(|argument| argument == "fleet-ui") {
+        return run_fleet_ui(FleetUiOptions::parse(arguments)?).await;
     }
     ferro_mgr::config::ManagerLimits::default()
         .validate()
@@ -224,7 +227,7 @@ struct FleetUiOptions {
 }
 
 impl FleetUiOptions {
-    fn parse() -> Result<Self, String> {
+    fn parse(mut arguments: impl Iterator<Item = OsString>) -> Result<Self, String> {
         let mut listen: SocketAddr = "127.0.0.1:8443".parse().expect("static address");
         let mut insecure_loopback = false;
         let mut login_ttl_seconds: i64 = 900;
@@ -243,22 +246,26 @@ impl FleetUiOptions {
             .unwrap_or_else(|| PathBuf::from(".ferrocrate-fleet"));
         let cluster_id =
             std::env::var("FERROCRATE_CLUSTER_ID").unwrap_or_else(|_| "local-cluster".into());
-        let mut arguments = std::env::args().skip(2);
         while let Some(argument) = arguments.next() {
-            let value = |arguments: &mut std::iter::Skip<std::env::Args>, name: &str| {
+            let argument = argument
+                .to_str()
+                .ok_or_else(|| "fleet-ui arguments must be valid UTF-8".to_string())?;
+            let mut value = || {
                 arguments
                     .next()
-                    .ok_or_else(|| format!("{name} requires a value"))
+                    .ok_or_else(|| format!("{argument} requires a value"))?
+                    .into_string()
+                    .map_err(|_| format!("{argument} requires a valid UTF-8 value"))
             };
-            match argument.as_str() {
+            match argument {
                 "--listen" => {
-                    listen = value(&mut arguments, "--listen")?
+                    listen = value()?
                         .parse()
                         .map_err(|error| format!("invalid --listen address: {error}"))?;
                 }
                 "--insecure-loopback" => insecure_loopback = true,
                 "--login-ttl-seconds" => {
-                    let raw = value(&mut arguments, "--login-ttl-seconds")?;
+                    let raw = value()?;
                     login_ttl_seconds = raw
                         .parse()
                         .map_err(|_| format!("invalid --login-ttl-seconds: {raw}"))?;
@@ -266,20 +273,14 @@ impl FleetUiOptions {
                         return Err("--login-ttl-seconds must be between 1 and 900".to_string());
                     }
                 }
-                "--tls-cert" => tls_cert = Some(value(&mut arguments, "--tls-cert")?.into()),
-                "--tls-key" => tls_key = Some(value(&mut arguments, "--tls-key")?.into()),
-                "--admin-endpoint" => admin_endpoint = value(&mut arguments, "--admin-endpoint")?,
-                "--admin-domain" => admin_domain = value(&mut arguments, "--admin-domain")?,
-                "--admin-server-ca" => {
-                    admin_server_ca = Some(value(&mut arguments, "--admin-server-ca")?.into())
-                }
-                "--operator-cert" => {
-                    operator_cert = Some(value(&mut arguments, "--operator-cert")?.into())
-                }
-                "--operator-key" => {
-                    operator_key = Some(value(&mut arguments, "--operator-key")?.into())
-                }
-                "--state-dir" => state_dir = value(&mut arguments, "--state-dir")?.into(),
+                "--tls-cert" => tls_cert = Some(value()?.into()),
+                "--tls-key" => tls_key = Some(value()?.into()),
+                "--admin-endpoint" => admin_endpoint = value()?,
+                "--admin-domain" => admin_domain = value()?,
+                "--admin-server-ca" => admin_server_ca = Some(value()?.into()),
+                "--operator-cert" => operator_cert = Some(value()?.into()),
+                "--operator-key" => operator_key = Some(value()?.into()),
+                "--state-dir" => state_dir = value()?.into(),
                 _ => return Err(format!("unknown fleet-ui argument {argument}")),
             }
         }
@@ -308,8 +309,7 @@ impl FleetUiOptions {
     }
 }
 
-async fn run_fleet_ui() -> Result<(), Box<dyn std::error::Error>> {
-    let options = FleetUiOptions::parse()?;
+async fn run_fleet_ui(options: FleetUiOptions) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&options.state_dir)?;
     std::fs::set_permissions(&options.state_dir, std::fs::Permissions::from_mode(0o700))?;
     let server_ca = std::fs::read(&options.admin_server_ca)?;

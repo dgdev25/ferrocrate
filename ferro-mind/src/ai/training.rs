@@ -443,12 +443,10 @@ pub struct TrainingPipeline {
     online_running: Arc<AtomicBool>,
     online_sample_cursor: HashMap<ModelType, usize>,
     online_retrain_delta: usize,
-}
-
-fn human_approval_required() -> bool {
-    std::env::var("FERROCRATE_AI_REQUIRE_APPROVAL")
-        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    #[cfg(test)]
+    ai_enabled_override: Option<bool>,
+    #[cfg(test)]
+    approval_required_override: Option<bool>,
 }
 
 impl TrainingPipeline {
@@ -461,6 +459,10 @@ impl TrainingPipeline {
             online_running: Arc::new(AtomicBool::new(false)),
             online_sample_cursor: HashMap::new(),
             online_retrain_delta: 1,
+            #[cfg(test)]
+            ai_enabled_override: None,
+            #[cfg(test)]
+            approval_required_override: None,
         };
         pipeline.online_retrain_delta = (pipeline.config.min_samples / 2).max(1);
         pipeline.load_version_history()?;
@@ -472,6 +474,24 @@ impl TrainingPipeline {
     pub fn is_ai_enabled() -> bool {
         std::env::var("FERROCRATE_AI")
             .map(|v| v == "1" || v == "true")
+            .unwrap_or(false)
+    }
+
+    fn training_enabled(&self) -> bool {
+        #[cfg(test)]
+        if let Some(enabled) = self.ai_enabled_override {
+            return enabled;
+        }
+        Self::is_ai_enabled()
+    }
+
+    fn human_approval_required(&self) -> bool {
+        #[cfg(test)]
+        if let Some(required) = self.approval_required_override {
+            return required;
+        }
+        std::env::var("FERROCRATE_AI_REQUIRE_APPROVAL")
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     }
 
@@ -699,7 +719,7 @@ impl TrainingPipeline {
 
     /// Train a model from data directory
     pub fn train(&mut self, model_type: ModelType) -> Result<TrainingResult, TrainingError> {
-        if !Self::is_ai_enabled() {
+        if !self.training_enabled() {
             return Err(TrainingError::AiDisabled);
         }
 
@@ -753,7 +773,7 @@ impl TrainingPipeline {
         // Update version history. Operators may require an explicit approval
         // step for candidates; the default remains backward-compatible
         // automatic activation after the loss/digest gates above.
-        let approved = !human_approval_required();
+        let approved = !self.human_approval_required();
         let model_version = ModelVersion {
             model_type: model_type.to_string(),
             version,
@@ -2156,9 +2176,13 @@ pub fn handle_export_rvf_command(
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::Mutex;
 
-    static AI_ENV_LOCK: Mutex<()> = Mutex::new(());
+    fn test_training_pipeline(config: TrainingConfig) -> TrainingPipeline {
+        let mut pipeline = TrainingPipeline::new(config).expect("pipeline");
+        pipeline.ai_enabled_override = Some(true);
+        pipeline.approval_required_override = Some(false);
+        pipeline
+    }
 
     fn setup_test_env() -> (tempfile::TempDir, TrainingConfig) {
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -2483,36 +2507,18 @@ mod tests {
 
     #[test]
     fn train_with_ai_disabled() {
-        let _guard = AI_ENV_LOCK.lock().expect("lock env");
         let (_temp, config) = setup_test_env();
-        unsafe {
-            std::env::remove_var("FERROCRATE_AI");
-        }
-
-        let mut pipeline = TrainingPipeline::new(config).unwrap();
+        let mut pipeline = test_training_pipeline(config);
+        pipeline.ai_enabled_override = Some(false);
         let result = pipeline.train(ModelType::ResourcePredictor);
 
-        // Should fail if AI is disabled
-        if !std::env::var("FERROCRATE_AI")
-            .unwrap_or_default()
-            .starts_with("1")
-        {
-            assert!(matches!(result, Err(TrainingError::AiDisabled)));
-        }
+        assert!(matches!(result, Err(TrainingError::AiDisabled)));
     }
 
     #[test]
     fn train_with_sufficient_data() {
-        let _guard = AI_ENV_LOCK.lock().expect("lock env");
         let (_temp, config) = setup_test_env();
-
-        // Skip test if AI is not enabled
-        if !TrainingPipeline::is_ai_enabled() {
-            eprintln!("Skipping train_with_sufficient_data test - FERROCRATE_AI not set");
-            return;
-        }
-
-        let mut pipeline = TrainingPipeline::new(config).unwrap();
+        let mut pipeline = test_training_pipeline(config);
         let result = pipeline.train(ModelType::ResourcePredictor);
 
         assert!(result.is_ok());
@@ -2524,16 +2530,8 @@ mod tests {
 
     #[test]
     fn version_increments_on_retrain() {
-        let _guard = AI_ENV_LOCK.lock().expect("lock env");
         let (_temp, config) = setup_test_env();
-
-        // Skip test if AI is not enabled
-        if !TrainingPipeline::is_ai_enabled() {
-            eprintln!("Skipping version_increments test - FERROCRATE_AI not set");
-            return;
-        }
-
-        let mut pipeline = TrainingPipeline::new(config).unwrap();
+        let mut pipeline = test_training_pipeline(config);
 
         let r1 = pipeline.train(ModelType::ResourcePredictor).unwrap();
         assert_eq!(r1.version, 1);
@@ -2544,17 +2542,12 @@ mod tests {
 
     #[test]
     fn loss_regression_gate_keeps_previous_active_version() {
-        let _guard = AI_ENV_LOCK.lock().expect("AI env lock");
         let (_temp, mut config) = setup_test_env();
         config.max_loss_regression = 0.0;
-        let previous_ai = std::env::var("FERROCRATE_AI").ok();
-        unsafe {
-            std::env::set_var("FERROCRATE_AI", "1");
-        }
         let sample_dir = config.data_dir.join("resource-predictor");
         fs::remove_dir_all(&sample_dir).expect("clear fixture samples");
         fs::create_dir_all(&sample_dir).expect("sample directory");
-        let mut pipeline = TrainingPipeline::new(config.clone()).expect("pipeline");
+        let mut pipeline = test_training_pipeline(config);
         let stable = serde_json::json!({
             "cpu_percent": 10.0,
             "memory_bytes": 1024,
@@ -2603,23 +2596,13 @@ mod tests {
                 .version,
             1
         );
-        match previous_ai {
-            Some(value) => unsafe { std::env::set_var("FERROCRATE_AI", value) },
-            None => unsafe { std::env::remove_var("FERROCRATE_AI") },
-        }
     }
 
     #[test]
     fn human_approval_mode_keeps_candidate_inactive_until_exact_digest_approval() {
-        let _guard = AI_ENV_LOCK.lock().expect("AI env lock");
         let (_temp, config) = setup_test_env();
-        let previous_ai = std::env::var("FERROCRATE_AI").ok();
-        let previous_approval = std::env::var("FERROCRATE_AI_REQUIRE_APPROVAL").ok();
-        unsafe {
-            std::env::set_var("FERROCRATE_AI", "1");
-            std::env::set_var("FERROCRATE_AI_REQUIRE_APPROVAL", "1");
-        }
-        let mut pipeline = TrainingPipeline::new(config).expect("pipeline");
+        let mut pipeline = test_training_pipeline(config);
+        pipeline.approval_required_override = Some(true);
         let trained = pipeline
             .train(ModelType::ResourcePredictor)
             .expect("candidate trains");
@@ -2646,28 +2629,12 @@ mod tests {
                 .version,
             trained.version
         );
-        match previous_ai {
-            Some(value) => unsafe { std::env::set_var("FERROCRATE_AI", value) },
-            None => unsafe { std::env::remove_var("FERROCRATE_AI") },
-        }
-        match previous_approval {
-            Some(value) => unsafe { std::env::set_var("FERROCRATE_AI_REQUIRE_APPROVAL", value) },
-            None => unsafe { std::env::remove_var("FERROCRATE_AI_REQUIRE_APPROVAL") },
-        }
     }
 
     #[test]
     fn rollback_to_previous_version() {
-        let _guard = AI_ENV_LOCK.lock().expect("lock env");
         let (_temp, config) = setup_test_env();
-
-        // Skip test if AI is not enabled
-        if !TrainingPipeline::is_ai_enabled() {
-            eprintln!("Skipping rollback test - FERROCRATE_AI not set");
-            return;
-        }
-
-        let mut pipeline = TrainingPipeline::new(config).unwrap();
+        let mut pipeline = test_training_pipeline(config);
 
         pipeline.train(ModelType::ResourcePredictor).unwrap();
         pipeline.train(ModelType::ResourcePredictor).unwrap();
@@ -2688,17 +2655,10 @@ mod tests {
 
     #[test]
     fn version_pruning() {
-        let _guard = AI_ENV_LOCK.lock().expect("lock env");
         let (_temp, mut config) = setup_test_env();
         config.max_versions = 2;
 
-        // Skip test if AI is not enabled
-        if !TrainingPipeline::is_ai_enabled() {
-            eprintln!("Skipping version_pruning test - FERROCRATE_AI not set");
-            return;
-        }
-
-        let mut pipeline = TrainingPipeline::new(config).unwrap();
+        let mut pipeline = test_training_pipeline(config);
 
         // Train 3 times
         pipeline.train(ModelType::ResourcePredictor).unwrap();
@@ -2713,7 +2673,6 @@ mod tests {
 
     #[test]
     fn online_learning_state() {
-        let _guard = AI_ENV_LOCK.lock().expect("lock env");
         let (_temp, mut config) = setup_test_env();
         config.online_learning = true;
 
@@ -2939,16 +2898,11 @@ mod tests {
 
     #[test]
     fn online_learning_trains_on_new_samples() {
-        let _guard = AI_ENV_LOCK.lock().expect("lock env");
         let (_temp, mut config) = setup_test_env();
         config.online_learning = true;
         config.min_samples = 3;
 
-        let previous_ai = std::env::var("FERROCRATE_AI").ok();
-        unsafe {
-            std::env::set_var("FERROCRATE_AI", "1");
-        }
-        let mut pipeline = TrainingPipeline::new(config).unwrap();
+        let mut pipeline = test_training_pipeline(config);
         pipeline.start_online_learning().unwrap();
 
         for i in 0..4 {
@@ -2966,15 +2920,6 @@ mod tests {
         let versions = pipeline.list_versions(ModelType::ResourcePredictor);
         assert!(!versions.is_empty());
         assert!(versions.iter().any(|version| version.active));
-
-        match previous_ai {
-            Some(value) => unsafe {
-                std::env::set_var("FERROCRATE_AI", value);
-            },
-            None => unsafe {
-                std::env::remove_var("FERROCRATE_AI");
-            },
-        }
     }
 
     #[cfg(feature = "rvf-persistence")]

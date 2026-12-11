@@ -23,6 +23,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import ssl
 import subprocess
 import tempfile
@@ -38,6 +39,15 @@ TOKEN_TTL_SECONDS = int(os.environ.get("PAID_TOKEN_TTL_SECONDS", "900"))
 SIGNING_SECRET = os.environ.get("PAID_GATEWAY_SIGNING_SECRET", "")
 ENTITLEMENT_PUBKEY = os.environ.get("FERROCRATE_ENTITLEMENT_PUBKEY", "")
 FERROCRATE_BIN = os.environ.get("FERROCRATE_BIN", "ferrocrate")
+ALLOWED_FERROCRATE_BINARIES = (
+    "ferrocrate",
+    "/usr/bin/ferrocrate",
+    "/usr/local/bin/ferrocrate",
+    "/opt/homebrew/bin/ferrocrate",
+)
+ALLOWED_FERROCRATE_BINARY_RE = re.compile(
+    r"^(?:/(?:usr/(?:local/)?|opt/homebrew/)?bin/)?ferrocrate$"
+)
 AUTH_MODE = os.environ.get("PAID_GATEWAY_AUTH_MODE", "hybrid")
 SESSION_JWT_SECRET = os.environ.get("PAID_SESSION_JWT_SECRET", "")
 AUDIT_LOG_PATH = os.environ.get("PAID_GATEWAY_AUDIT_LOG", "")
@@ -216,10 +226,21 @@ def parse_entitlement_status(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def _ferrocrate_binary() -> str:
+    configured = FERROCRATE_BIN.strip()
+    if not ALLOWED_FERROCRATE_BINARY_RE.fullmatch(configured):
+        raise ValueError(f"Unsupported FERROCRATE_BIN binary: {configured!r}")
+    for candidate in ALLOWED_FERROCRATE_BINARIES:
+        if configured == candidate:
+            return candidate
+    raise ValueError(f"Unsupported FERROCRATE_BIN binary: {configured!r}")
+
+
 def verify_entitlement(envelope: dict[str, Any]) -> dict[str, Any]:
     if not ENTITLEMENT_PUBKEY:
         raise ValueError("FERROCRATE_ENTITLEMENT_PUBKEY is required")
 
+    ferrocrate_bin = _ferrocrate_binary()
     with tempfile.NamedTemporaryFile("w", delete=False) as handle:
         json.dump(envelope, handle)
         entitlement_path = handle.name
@@ -229,7 +250,7 @@ def verify_entitlement(envelope: dict[str, Any]) -> dict[str, Any]:
     env["FERROCRATE_ENTITLEMENT_PUBKEY"] = ENTITLEMENT_PUBKEY
     try:
         proc = subprocess.run(
-            [FERROCRATE_BIN, "entitlement", "status", "--json"],
+            [ferrocrate_bin, "entitlement", "status", "--json"],
             env=env,
             text=True,
             capture_output=True,

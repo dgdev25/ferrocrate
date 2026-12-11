@@ -2,8 +2,59 @@
 """Normalize borrowed-suite output without hiding aggregates or incomplete runs."""
 import argparse
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
+
+
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._@:+-]+$")
+
+
+def _allowed_roots():
+    roots = [
+        os.getcwd(),
+        tempfile.gettempdir(),
+        "/tmp",
+        "/var/tmp",
+        "/run",
+        "/var/run",
+        "/data",
+    ]
+    home = os.path.expanduser("~")
+    if home and os.path.isabs(home):
+        roots.append(home)
+    return tuple(dict.fromkeys(os.path.abspath(root) for root in roots if root and root != os.sep))
+
+
+def _safe_path(base_dir, user_path):
+    if not user_path or "\x00" in user_path:
+        raise ValueError("invalid path")
+    abs_base = os.path.abspath(base_dir)
+    rel = os.path.relpath(user_path, abs_base) if os.path.isabs(user_path) else user_path
+    parts = [part for part in rel.split(os.sep) if part and part != "."]
+    if not parts or any(part == ".." or not _SAFE_SEGMENT_RE.fullmatch(part) for part in parts):
+        raise ValueError(f"invalid path: {user_path}")
+    candidate = os.path.join(abs_base, *parts)
+    if not os.path.abspath(candidate).startswith(abs_base + os.sep):
+        raise ValueError(f"path escapes base directory: {user_path}")
+    real_base = os.path.realpath(abs_base)
+    resolved = os.path.realpath(candidate)
+    if not resolved.startswith(real_base + os.sep):
+        raise ValueError(f"resolved path escapes base directory: {user_path}")
+    return resolved
+
+
+def _resolve_path(user_path):
+    if not user_path or "\x00" in user_path:
+        raise ValueError("invalid path")
+    if not os.path.isabs(user_path):
+        return _safe_path(os.getcwd(), user_path)
+    abs_input = os.path.abspath(user_path)
+    for root in _allowed_roots():
+        if abs_input.startswith(root + os.sep):
+            return _safe_path(root, user_path)
+    raise ValueError(f"path outside allowed directories: {user_path}")
 
 
 def fault(message, step="harness"):
@@ -82,13 +133,17 @@ def main():
     parser.add_argument("--skip-pattern")
     args = parser.parse_args()
     try:
-        text = Path(args.input).read_text()
+        input_path = _resolve_path(args.input)
+        # _resolve_path allowlists path segments and checks lexical and symlink containment.
+        text = Path(input_path).read_text(encoding="utf-8")
         rows = parse_go(text, args.skip_pattern) if args.kind == "go" else parse_cri(json.loads(text))
     except (OSError, ValueError, TypeError, AttributeError) as error:
         rows = [fault(f"cannot parse {args.kind} results: {error}")]
     provenance = {"source": args.suite, "suite": args.suite, "engine": args.engine,
                   "run": args.run, "head": args.head, "suite_head": args.suite_head}
-    with open(args.output, "a") as output:
+    output_path = _resolve_path(args.output)
+    # _resolve_path allowlists path segments and checks lexical and symlink containment.
+    with open(output_path, "a", encoding="utf-8") as output:
         for row in rows:
             row.update(provenance)
             row.update(exit=1 if row["status"] in ("fail", "error") else 0, ms=0)

@@ -7,7 +7,8 @@ const FORCE_SHM: &str = "WEBKIT_DMABUF_RENDERER_FORCE_SHM";
 const DISABLE_COMPOSITING: &str = "WEBKIT_DISABLE_COMPOSITING_MODE";
 
 pub fn apply() -> Result<(), String> {
-    let safe = std::env::args_os().any(|arg| arg == "--safe-rendering");
+    // Discard argv[0] before checking the caller's rendering preference.
+    let safe = std::env::args_os().skip(1).any(|arg| arg == "--safe-rendering");
     let appimage = std::env::var_os("APPIMAGE").is_some();
     let nvidia = nvidia_gpu(Path::new("/sys/class/drm"));
     let owned = [FORCE_SHM, "WEBKIT_DISABLE_DMABUF_RENDERER", DISABLE_COMPOSITING];

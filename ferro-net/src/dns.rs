@@ -125,10 +125,8 @@ mod tests {
 
     #[test]
     fn writes_resolver_configuration_atomically_and_reads_it_back() {
-        let directory =
-            std::env::temp_dir().join(format!("ferrocrate-dns-test-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("resolv.conf");
+        let directory = tempfile::tempdir().expect("resolver directory");
+        let path = directory.path().join("resolv.conf");
         let config = DnsConfig {
             servers: vec!["127.0.0.53".into()],
             search: vec!["example.local".into()],
@@ -138,7 +136,6 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             render_resolv_conf(&config)
         );
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

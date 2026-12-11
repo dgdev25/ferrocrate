@@ -262,7 +262,7 @@ source_commit="$(git -C "$repo_root" rev-parse HEAD 2>/dev/null)" ||
   harness_error "cannot resolve the FerroCrate source commit"
 
 socket="$runtime_dir/docker.sock"
-host="unix://$socket"
+docker_host="unix://$socket"
 log_tmp="$work_root/executions.tsv"
 scoreboard_tmp=""
 log_publish_tmp=""
@@ -449,32 +449,32 @@ cleanup() {
   if [[ "$daemon_ready" == 1 ]]; then
     cleanup_token="$(next_cleanup_token)"
     run_bounded_owned 15 3 "$cleanup_token" \
-      env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+      env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
         "${compose_client[@]}" --project-name "$compose_project" --file "$fixture" down --timeout 2 \
       >/dev/null 2>&1 || true
     cleanup_token="$(next_cleanup_token)"
     run_bounded_owned 15 3 "$cleanup_token" \
-      env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+      env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
         "${compose_client[@]}" --project-name "$compose_parity_project" \
           --file "$compose_parity_dir/compose.yml" --profile optional down --timeout 2 \
       >/dev/null 2>&1 || true
     cleanup_token="$(next_cleanup_token)"
     run_bounded_owned 15 3 "$cleanup_token" \
-      env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+      env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
         docker rm --force "$container" "$attach_container" "$write_only_log_container" "$alias_target" \
       >/dev/null 2>&1 || true
     cleanup_token="$(next_cleanup_token)"
     run_bounded_owned 15 3 "$cleanup_token" \
-      env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+      env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
         docker network rm "$network" "$secondary_network" "$alias_network" >/dev/null 2>&1 || true
     cleanup_token="$(next_cleanup_token)"
     run_bounded_owned 15 3 "$cleanup_token" \
-      env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+      env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
         docker network rm "$compose_frontend_network" "$compose_backend_network" \
       >/dev/null 2>&1 || true
     cleanup_token="$(next_cleanup_token)"
     run_bounded_owned 15 3 "$cleanup_token" \
-      env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+      env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
         docker image rm --force "$image" >/dev/null 2>&1 || true
   fi
   if [[ -n "$daemon_pid" ]]; then
@@ -631,7 +631,7 @@ record_command() {
   fi
   started="$(date +%s%N)"
   command_token="$process_token_base-client-$sequence"
-  local -a client_env=(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" "${record_env[@]}")
+  local -a client_env=(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" "${record_env[@]}")
   if [[ "$record_docker_buildkit" == classic ]]; then client_env+=(DOCKER_BUILDKIT=0); fi
   if run_bounded_owned "$command_timeout" 5 "$command_token" \
       "${client_env[@]}" FERROCRATE_CONFORMANCE_RECORD_ID="$id" "${client_command[@]}" \
@@ -680,7 +680,7 @@ record_command_expect() {
   fi
   started="$(date +%s%N)"
   command_token="$process_token_base-client-$sequence"
-  local -a client_env=(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" "${record_env[@]}")
+  local -a client_env=(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" "${record_env[@]}")
   if [[ "$record_docker_buildkit" == classic ]]; then client_env+=(DOCKER_BUILDKIT=0); fi
   if run_bounded_owned "$command_timeout" 5 "$command_token" \
       "${client_env[@]}" FERROCRATE_CONFORMANCE_RECORD_ID="$id" "${client_command[@]}" \
@@ -710,7 +710,7 @@ record_command_expect() {
 
 record_created_container_wait() {
   local starter_pid
-  local -a starter_env=(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config")
+  local -a starter_env=(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config")
   if [[ "$builder_mode" == classic ]]; then starter_env+=(DOCKER_BUILDKIT=0); fi
   record_command created-container-create container create --name "$created_wait_container" \
     "$image" /bin/busybox true
@@ -737,7 +737,7 @@ record_expected_daemon_error() {
   command_text="$(shell_command "$@") [expected daemon error]"
   started="$(date +%s%N)"
   command_token="$process_token_base-client-$sequence"
-  local -a client_env=(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config")
+  local -a client_env=(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config")
   if [[ "$record_docker_buildkit" == classic ]]; then client_env+=(DOCKER_BUILDKIT=0); fi
   if run_bounded_owned "$command_timeout" 5 "$command_token" \
       "${client_env[@]}" FERROCRATE_CONFORMANCE_RECORD_ID="$id" docker "$@" \
@@ -776,7 +776,7 @@ record_compose_watch_sync() {
   (sleep 2; printf 'synced\n' >"$compose_parity_dir/watch-source/marker.txt") &
   modifier_pid=$!
   command_token="$process_token_base-client-$sequence"
-  local -a client_env=(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config")
+  local -a client_env=(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config")
   if [[ "$builder_mode" == classic ]]; then client_env+=(DOCKER_BUILDKIT=0); fi
   if run_bounded_owned 8 3 "$command_token" \
       "${client_env[@]}" "${compose_client[@]}" --ansi never --project-name "$compose_parity_project" \
@@ -848,7 +848,7 @@ record_foreground_output() {
   command_text="docker run --rm alpine:3.20 echo hi && docker run --rm -t alpine:3.20 echo hi [stdout exact]"
   started="$(date +%s%N)"
   command_token="$process_token_base-client-$sequence"
-  local -a client_env=(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config")
+  local -a client_env=(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config")
   if [[ "$builder_mode" == classic ]]; then client_env+=(DOCKER_BUILDKIT=0); fi
   exit_code=0
   run_bounded_owned "$command_timeout" 5 "$command_token" \
@@ -887,7 +887,7 @@ record_foreground_stderr() {
   command_text="docker run --rm alpine:3.20 sh -c 'echo foreground-error >&2' [stderr exact]"
   started="$(date +%s%N)"
   command_token="$process_token_base-client-$sequence"
-  local -a client_env=(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config")
+  local -a client_env=(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config")
   if [[ "$builder_mode" == classic ]]; then client_env+=(DOCKER_BUILDKIT=0); fi
   exit_code=0
   run_bounded_owned "$command_timeout" 5 "$command_token" \
@@ -930,7 +930,7 @@ record_concurrency_stress() {
     probe_stderr="$work_root/stress-$iteration.stderr"
     for probe in 1 2 3; do
       if ! run_bounded_owned "$command_timeout" 5 "$command_token-output-$probe" \
-          env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+          env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
             "${affinity[@]}" docker run --rm alpine:3.20 echo hi \
           >"$probe_stdout" 2>"$probe_stderr" \
           || [[ "$(tr -d '\r' <"$probe_stdout")" != hi ]] || [[ -s "$probe_stderr" ]]; then
@@ -943,7 +943,7 @@ record_concurrency_stress() {
     done
     [[ "$exit_code" == 0 ]] || break
     if ! run_bounded_owned "$command_timeout" 5 "$command_token-tty" \
-        env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+        env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
           "${affinity[@]}" docker run --rm -t alpine:3.20 echo hi \
         >"$probe_stdout" 2>"$probe_stderr" \
         || [[ "$(tr -d '\r' <"$probe_stdout")" != hi ]] || [[ -s "$probe_stderr" ]]; then
@@ -953,7 +953,7 @@ record_concurrency_stress() {
       break
     fi
     if ! run_bounded_owned "$command_timeout" 5 "$command_token-stderr" \
-        env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+        env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
           "${affinity[@]}" docker run --rm alpine:3.20 sh -c 'echo foreground-error >&2' \
         >"$probe_stdout" 2>"$probe_stderr" \
         || [[ -s "$probe_stdout" ]] \
@@ -965,14 +965,14 @@ record_concurrency_stress() {
     fi
     project="${compose_parity_project}-stress-$iteration"
     if ! run_bounded_owned "$command_timeout" 5 "$command_token-scale" \
-        env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+        env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
           "${affinity[@]}" "${compose_client[@]}" --ansi never --project-name "$project" \
             --file "$compose_parity_dir/compose.yml" --profile optional up --detach --scale worker=3 \
         >>"$stdout_file" 2>>"$stderr_file"; then
       exit_code=1
     fi
     run_bounded_owned "$command_timeout" 5 "$command_token-down" \
-      env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+      env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
         "${affinity[@]}" "${compose_client[@]}" --ansi never --project-name "$project" \
           --file "$compose_parity_dir/compose.yml" --profile optional down --timeout 2 \
       >>"$stdout_file" 2>>"$stderr_file" || exit_code=1
@@ -1006,22 +1006,22 @@ record_command engine-info client info
 # deliberately unconditional: one failed command must not suppress later rows.
 bootstrap_token="$process_token_base-builder-parity-bootstrap"
 if [[ "$builder_mode" == buildkit ]]; then
-  bootstrap_env=(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0)
+  bootstrap_env=(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0)
 else
-  bootstrap_env=(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config")
+  bootstrap_env=(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config")
 fi
 if ! run_bounded_owned "$command_timeout" 5 "$bootstrap_token" \
     "${bootstrap_env[@]}" docker build --tag "$image" "$context_dir" >/dev/null 2>&1; then
   harness_error "builder parity bootstrap failed"
 fi
-parity_digest="$(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+parity_digest="$(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
   docker image inspect --format '{{.Id}}' "$image")" || harness_error "cannot inspect parity bootstrap image"
 record_command image-build image build --tag "$image" "$context_dir"
-recorded_digest="$(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+recorded_digest="$(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
   docker image inspect --format '{{.Id}}' "$image")" || harness_error "cannot inspect recorded build image"
 [[ "$recorded_digest" == "$parity_digest" ]] ||
   harness_error "classic/BuildKit digest mismatch: $parity_digest != $recorded_digest"
-if env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
+if env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0 \
     docker image inspect alpine:3.20 >/dev/null 2>&1; then
   harness_error "cold-base fixture unexpectedly found alpine:3.20 in the isolated image store"
 fi
@@ -1036,9 +1036,9 @@ printf 'FROM %s\nRUN ["/bin/busybox", "sh", "-c", "echo buildkit-expected-failur
 failure_token="$process_token_base-builder-failure"
 failure_stderr="$work_root/failing-build.stderr"
 if [[ "$builder_mode" == buildkit ]]; then
-  failure_env=(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config")
+  failure_env=(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config")
 else
-  failure_env=(env DOCKER_HOST="$host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0)
+  failure_env=(env DOCKER_HOST="$docker_host" DOCKER_CONFIG="$docker_config" DOCKER_BUILDKIT=0)
 fi
 if run_bounded_owned "$command_timeout" 5 "$failure_token" \
     "${failure_env[@]}" docker build "$failure_context_dir" >/dev/null 2>"$failure_stderr"; then

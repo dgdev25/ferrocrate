@@ -349,12 +349,18 @@ enum VmCommands {
 #[derive(Debug, Subcommand)]
 enum AutostartCommands {
     InstallMacos {
+        /// Absolute path to the installed desktop daemon.
+        #[arg(long)]
+        executable_path: PathBuf,
         #[arg(long)]
         output_path: Option<String>,
         #[arg(long, default_value = "127.0.0.1:4288")]
         addr: String,
     },
     InstallWindows {
+        /// Absolute path to the installed desktop daemon.
+        #[arg(long)]
+        executable_path: PathBuf,
         #[arg(long)]
         output_path: Option<String>,
         #[arg(long, default_value = "127.0.0.1:4288")]
@@ -2659,16 +2665,16 @@ fn run_vm_command(state_file: Option<&str>, command: VmCommands) -> Result<(), D
 
 fn run_autostart_command(command: AutostartCommands) -> Result<(), DesktopError> {
     match command {
-        AutostartCommands::InstallMacos { output_path, addr } => {
+        AutostartCommands::InstallMacos {
+            executable_path,
+            output_path,
+            addr,
+        } => {
+            let exe_path = autostart_executable_path(&executable_path)?;
             let output = output_path
                 .map(PathBuf::from)
                 .unwrap_or_else(default_macos_launch_agent_path);
-            let exe_path = std::env::current_exe()?;
-            let content = render_macos_launch_agent_plist(
-                "io.ferrocrate.desktop",
-                exe_path.to_string_lossy().as_ref(),
-                &addr,
-            );
+            let content = render_macos_launch_agent_plist("io.ferrocrate.desktop", exe_path, &addr);
             if let Some(parent) = output.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -2679,16 +2685,26 @@ fn run_autostart_command(command: AutostartCommands) -> Result<(), DesktopError>
             );
             Ok(())
         }
-        AutostartCommands::InstallWindows { output_path, addr } => {
+        AutostartCommands::InstallWindows {
+            executable_path,
+            output_path,
+            addr,
+        } => {
+            let exe_path = autostart_executable_path(&executable_path)?;
+            if exe_path.contains('"') || exe_path.ends_with('\\') {
+                return Err(DesktopError::Invalid(
+                    "--executable-path must be a Windows executable file path".to_string(),
+                ));
+            }
+            if addr.is_empty()
+                || addr.contains(|ch: char| ch.is_whitespace() || ch.is_control() || ch == '"')
+            {
+                return Err(DesktopError::Invalid("invalid service address".to_string()));
+            }
             let output = output_path
                 .map(PathBuf::from)
                 .unwrap_or_else(default_windows_service_script_path);
-            let exe_path = std::env::current_exe()?;
-            let content = render_windows_service_script(
-                "FerroDesktop",
-                exe_path.to_string_lossy().as_ref(),
-                &addr,
-            );
+            let content = render_windows_service_script("FerroDesktop", exe_path, &addr);
             if let Some(parent) = output.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -2700,6 +2716,17 @@ fn run_autostart_command(command: AutostartCommands) -> Result<(), DesktopError>
             Ok(())
         }
     }
+}
+
+fn autostart_executable_path(path: &Path) -> Result<&str, DesktopError> {
+    path.to_str()
+        .filter(|value| path.is_absolute() && !value.contains(char::is_control))
+        .ok_or_else(|| {
+            DesktopError::Invalid(
+                "--executable-path must be an absolute UTF-8 path without control characters"
+                    .to_string(),
+            )
+        })
 }
 
 fn default_macos_launch_agent_path() -> PathBuf {
@@ -2722,6 +2749,15 @@ fn default_windows_service_script_path() -> PathBuf {
 }
 
 fn render_macos_launch_agent_plist(label: &str, ferro_desktop_bin: &str, addr: &str) -> String {
+    let escape_xml = |value: &str| {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let label = escape_xml(label);
+    let ferro_desktop_bin = escape_xml(ferro_desktop_bin);
+    let addr = escape_xml(addr);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -2751,10 +2787,15 @@ fn render_windows_service_script(
     ferro_desktop_bin: &str,
     addr: &str,
 ) -> String {
+    let mut bin_path = format!(r#""{ferro_desktop_bin}" daemon --addr {addr}"#);
+    // PowerShell also recognizes smart single quotes as string delimiters.
+    for quote in ['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'] {
+        bin_path = bin_path.replace(quote, &format!("{quote}{quote}"));
+    }
     format!(
         r#"$ErrorActionPreference = "Stop"
 $serviceName = "{service_name}"
-$binPath = '"{ferro_desktop_bin}" daemon --addr {addr}'
+$binPath = '{bin_path}'
 
 if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {{
   Write-Host "Service already exists: $serviceName"

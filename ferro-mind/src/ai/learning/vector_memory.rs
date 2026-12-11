@@ -67,7 +67,12 @@ impl VectorMemory {
     /// - `legacy` (in-memory)
     #[cfg(feature = "rvf-persistence")]
     pub fn with_backend(path: &Path, dimensions: usize) -> Result<Self, String> {
-        let backend = std::env::var("FERROCRATE_AI_BACKEND").unwrap_or_else(|_| "rvf".to_string());
+        let backend = std::env::var("FERROCRATE_AI_BACKEND");
+        Self::with_backend_name(path, dimensions, backend.as_deref().unwrap_or("rvf"))
+    }
+
+    #[cfg(feature = "rvf-persistence")]
+    fn with_backend_name(path: &Path, dimensions: usize, backend: &str) -> Result<Self, String> {
         if backend.eq_ignore_ascii_case("legacy") {
             return Ok(Self::with_dimensions(dimensions));
         }
@@ -353,13 +358,11 @@ mod tests {
 
     #[cfg(feature = "rvf-persistence")]
     #[test]
-    fn backend_selector_respects_legacy_env() {
+    fn backend_selector_uses_legacy_memory() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("backend.rvf");
-        unsafe {
-            std::env::set_var("FERROCRATE_AI_BACKEND", "legacy");
-        }
-        let mut memory = VectorMemory::with_backend(&path, 3).expect("backend");
+        let mut memory = VectorMemory::with_backend_name(&path, 3, "legacy").expect("backend");
+        assert!(memory.rvf.is_none());
         memory.insert(VectorEntry {
             id: Some(VectorId::from("legacy")),
             vector: vec![0.0, 0.0, 1.0],
@@ -367,9 +370,6 @@ mod tests {
         });
         let results = memory.search(&[0.0, 0.0, 1.0], 1, DistanceMetric::Cosine);
         assert_eq!(results.len(), 1);
-        unsafe {
-            std::env::remove_var("FERROCRATE_AI_BACKEND");
-        }
     }
 
     #[cfg(feature = "rvf-persistence")]

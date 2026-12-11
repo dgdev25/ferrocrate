@@ -3,9 +3,12 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+
+_SAFE_REPO_PATH_RE = re.compile(r"^[A-Za-z0-9._/ +-]+$")
 
 REQUIRED_CHECKS = (
     "rootless-compose", "storage-crash-recovery", "migration-rollback", "capacity-100-containers",
@@ -74,6 +77,16 @@ def unique_object(pairs):
     return output
 
 
+def _validate_repo_dir(repo: Path) -> Path:
+    raw = str(repo)
+    if not raw or "\x00" in raw or not _SAFE_REPO_PATH_RE.fullmatch(raw):
+        raise ValueError(f"invalid repository path: {repo}")
+    resolved = Path(os.path.realpath(os.path.abspath(raw)))
+    if not resolved.is_dir():
+        raise ValueError(f"repository path is not a directory: {repo}")
+    return resolved
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path)
@@ -81,12 +94,13 @@ def main():
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
     try:
-        head = subprocess.check_output(["git", "-C", str(args.repo), "rev-parse", "HEAD"], text=True).strip()
+        repo_dir = _validate_repo_dir(args.repo)
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
         if args.candidate != head:
             raise ValueError("requested candidate differs from checked-out HEAD")
-        if subprocess.check_output(["git", "-C", str(args.repo), "status", "--porcelain"], text=True).strip():
+        if subprocess.check_output(["git", "status", "--porcelain"], cwd=repo_dir, text=True).strip():
             raise ValueError("checked-out source is dirty; final release evidence cannot qualify it")
-        matrix = args.repo / "docs/evidence/host-matrix/rows.tsv"
+        matrix = repo_dir / "docs/evidence/host-matrix/rows.tsv"
         rows = [line.split("|", 1)[0] for line in matrix.read_text().splitlines() if line.strip() and not line.startswith("#")]
         if not rows:
             raise ValueError("advertised host matrix is empty")

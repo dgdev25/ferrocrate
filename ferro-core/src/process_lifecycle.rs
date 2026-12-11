@@ -1,6 +1,6 @@
 use nix::errno::Errno;
 use nix::sys::signal::{kill, Signal};
-use nix::unistd::Pid;
+use nix::unistd::{getpgid, Pid};
 use std::process::{Child, Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -331,9 +331,10 @@ pub fn owned_descendants_deepest_first(root: u32) -> Vec<u32> {
 
 fn verified_owned_group_members(leader: u32, leader_start: Option<u64>) -> Option<Vec<(u32, u64)>> {
     let expected_start = leader_start?;
+    let leader_pid = Pid::from_raw(i32::try_from(leader).ok()?);
     if process_start_time_of(leader) != Some(expected_start)
         || uid_of_pid(leader) != Some(own_uid())
-        || unsafe { nix::libc::getpgid(leader as i32) } != leader as i32
+        || getpgid(Some(leader_pid)) != Ok(leader_pid)
     {
         return None;
     }
@@ -482,6 +483,7 @@ pub fn stop_pid_verified(
 #[cfg(test)]
 mod tests {
     use super::{kill_pid, probe_pid, stop_pid, stop_pid_verified, ManagedProcess, ProcessState};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -528,21 +530,22 @@ mod tests {
 
     #[test]
     fn managed_process_supports_unbounded_graceful_stop() {
-        let marker = std::env::temp_dir().join(format!(
-            "ferrocrate-graceful-stop-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock is after epoch")
-                .as_nanos()
-        ));
-        let marker_text = marker.to_string_lossy().into_owned();
-        let command = format!(
-            "trap 'exit 0' TERM; : > '{}'; while :; do sleep 1; done",
-            marker_text
-        );
-        let mut proc =
-            ManagedProcess::start(shell_path(), &["-c", &command]).expect("process starts");
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private temp dir");
+        let marker = dir.path().join("ready");
+        let command = "trap 'exit 0' TERM; : > \"$1\"; while :; do sleep 1; done";
+        let mut proc = ManagedProcess::start(
+            shell_path(),
+            &[
+                "-c",
+                command,
+                "sh",
+                marker.to_str().expect("UTF-8 marker path"),
+            ],
+        )
+        .expect("process starts");
         let ready_deadline = Instant::now() + Duration::from_secs(1);
         while !marker.exists() && Instant::now() < ready_deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -552,7 +555,6 @@ mod tests {
             "graceful-stop fixture did not become ready"
         );
         let status = proc.stop(Duration::MAX).expect("unbounded stop");
-        let _ = std::fs::remove_file(&marker);
         assert!(status.success());
         assert_eq!(proc.state(), ProcessState::Exited);
     }

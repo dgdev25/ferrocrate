@@ -3,8 +3,10 @@
 import argparse
 from datetime import date
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -97,15 +99,31 @@ def validate_report(report, ignored, accepted, package_count):
     return count
 
 
+_SAFE_CARGO_RE = re.compile(r'^[A-Za-z0-9._/+-]+$')
+
+
+def _resolve_cargo(cargo):
+    if cargo == 'cargo':
+        return 'cargo'
+    if not isinstance(cargo, str) or not _SAFE_CARGO_RE.fullmatch(cargo) or '..' in Path(cargo).parts:
+        raise ValueError(f'Invalid cargo executable: {cargo!r}')
+    resolved = shutil.which(cargo)
+    if not resolved:
+        raise ValueError(f'Cargo executable not found: {cargo!r}')
+    return os.path.realpath(resolved)
+
+
 def audit_tauri(cargo, root, ignored, accepted, package_count):
+    cargo_bin = _resolve_cargo(cargo)
     lock_path = root / TAURI_LOCK
     before = lock_path.read_bytes()
     # Keep all findings visible: no desktop --ignore switches or category
     # suppression. A nonzero warning result is accepted only after exact
     # advisory/package/checksum/classification checks below.
+    # The operator selects a validated Cargo executable. The audit arguments are fixed.
     result = subprocess.run(
-        [cargo, 'audit', '--deny', 'warnings', '--file', TAURI_LOCK, '--json'],
-        cwd=root, text=True, capture_output=True, timeout=300,
+        [cargo_bin, 'audit', '--deny', 'warnings', '--file', TAURI_LOCK, '--json'],
+        cwd=root, text=True, capture_output=True, timeout=300, shell=False,
     )
     if result.returncode not in (0, 1):
         raise ValueError(f'cargo audit failed ({result.returncode}): {result.stderr.strip()}')

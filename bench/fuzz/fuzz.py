@@ -22,7 +22,7 @@ Set FERROCRATE_HOME before running. Several agents share this host; each must us
 its own runtime store or they terminate each other's containers and builds.
 """
 from __future__ import annotations
-import argparse, json, os, random, re, shutil, subprocess, sys, time, uuid
+import argparse, hashlib, json, os, re, secrets, shutil, subprocess, sys, time, uuid
 from pathlib import Path
 
 BENCH = Path(__file__).resolve().parent.parent
@@ -45,6 +45,55 @@ NOISE = [
     (re.compile(r"\b(\d{1,3}\.){3}\d{1,3}\b"), "<ip>"),
     (re.compile(r"\s+"), " "),
 ]
+
+
+_SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9._/:=@,+ -]+$")
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_PID_RE = re.compile(r"^[0-9]+$")
+_ALLOWED_PGREP_PATTERNS = {
+    "slirp4netns": "slirp4netns",
+    "ferro-cli daemon": "ferro-cli daemon",
+}
+
+
+def _validate_arg(arg: str) -> str:
+    if not isinstance(arg, str) or not _SAFE_ARG_RE.fullmatch(arg):
+        raise ValueError(f"Unsafe command argument: {arg!r}")
+    return arg
+
+
+def _safe_path(base_dir: str | Path, user_path: str | Path) -> Path:
+    """Validate user_path stays strictly inside base_dir before and after realpath."""
+    rel = str(user_path)
+    if not rel or "\x00" in rel or os.path.isabs(rel):
+        raise ValueError(f"Invalid relative path: {user_path!r}")
+    parts = Path(rel).parts
+    if not parts or any(p in ("", ".", "..") or not _SAFE_SEGMENT_RE.fullmatch(p) for p in parts):
+        raise ValueError(f"Invalid path segment: {user_path!r}")
+    base_abs = os.path.abspath(str(base_dir))
+    candidate = os.path.abspath(os.path.join(base_abs, rel))
+    if not candidate.startswith(base_abs + os.sep):
+        raise ValueError(f"Path escapes base directory: {user_path!r}")
+    base_real = os.path.realpath(base_abs)
+    resolved = os.path.realpath(candidate)
+    if not resolved.startswith(base_real + os.sep):
+        raise ValueError(f"Resolved path escapes base directory: {user_path!r}")
+    return Path(resolved)
+
+
+class _SeqSelector:
+    """Select sequence steps using secrets by default, or deterministic SHA-256 when seeded."""
+
+    def __init__(self, seed: int | None = None):
+        self._seed = seed
+        self._counter = 0
+
+    def choice(self, seq):
+        if self._seed is None:
+            return secrets.choice(seq)
+        digest = hashlib.sha256(f"{self._seed}:{self._counter}".encode()).digest()
+        self._counter += 1
+        return seq[int.from_bytes(digest[:8], "big") % len(seq)]
 
 
 def normalise(text: str) -> str:
@@ -74,8 +123,14 @@ class Engine:
         self.name, self.argv = name, argv
 
     def run(self, args: list[str], timeout: int = STEP_TIMEOUT) -> tuple[int, str, str]:
+        safe_args = [_validate_arg(a) for a in args]
         try:
-            p = subprocess.run(self.argv + args, capture_output=True, text=True, timeout=timeout)
+            if self.name == "docker":
+                p = subprocess.run(["docker", *safe_args], capture_output=True, text=True, timeout=timeout, shell=False)
+            elif self.name == "ferrocrate":
+                p = subprocess.run([ADAPTER, *safe_args], capture_output=True, text=True, timeout=timeout, shell=False)
+            else:
+                raise ValueError(f"Unsupported engine: {self.name!r}")
             return p.returncode, p.stdout, p.stderr
         except subprocess.TimeoutExpired:
             return 124, "", f"timeout after {timeout}s"
@@ -143,7 +198,14 @@ FERROCRATE = FerroEngine("ferrocrate", [ADAPTER])
 # start with a create so later steps have something to act on.
 
 def scratch_dir(tag: str) -> Path:
-    return Path(f"/tmp/fzscratch-{tag}")
+    base = Path("/tmp").resolve()
+    name = f"fzscratch-{tag}"
+    if not _SAFE_SEGMENT_RE.fullmatch(name):
+        raise ValueError(f"Invalid scratch directory name: {name!r}")
+    path = _safe_path(base, name)
+    if path != base / name:
+        raise ValueError(f"Scratch directory resolves to a different path: {name!r}")
+    return path
 
 
 def prepare_scratch(tag: str) -> None:
@@ -152,7 +214,7 @@ def prepare_scratch(tag: str) -> None:
     (d / "in.txt").write_text(f"fuzz-data-{tag}\n")
 
 
-def gen_sequence(rng: random.Random, tag: str, length: int) -> list[tuple[str, list[str]]]:
+def gen_sequence(rng: _SeqSelector, tag: str, length: int) -> list[tuple[str, list[str]]]:
     c, c2, v = f"fz-{tag}", f"fz2-{tag}", f"fzv-{tag}"
     net, img, img2 = f"fzn-{tag}", f"fzimg-{tag}:latest", f"fzimg2-{tag}:copy"
     d = scratch_dir(tag)
@@ -248,6 +310,7 @@ def cleanup(tag: str) -> None:
             for name in (f"fz-{tag}", f"fz-{tag}-r", f"fz2-{tag}"):
                 engine.run(["rm", "-f", name], timeout=30)
     ensure_base_image()
+    # scratch_dir validates containment and rejects aliases to other directories.
     shutil.rmtree(scratch_dir(tag), ignore_errors=True)
 
 
@@ -302,7 +365,6 @@ def run_sequence(seq: list[tuple[str, list[str]]], tag: str) -> dict | None:
         agree_state = d_state == f_state
         if not (agree_status and agree_stdout and agree_state):
             cleanup(tag)
-            shutil.rmtree(scratch_dir(tag), ignore_errors=True)
             return {
                 "step": index, "label": label, "args": args,
                 "docker": {"exit": d_code, "stdout": d_out[-400:], "stderr": d_err[-400:], "state": d_state},
@@ -344,18 +406,24 @@ def audit() -> dict:
     home = os.environ.get("FERROCRATE_HOME", str(Path.home() / ".ferrocrate"))
 
     def mine(pid: str) -> bool:
+        if not _SAFE_PID_RE.fullmatch(pid):
+            return False
         try:
-            env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+            env = _safe_path("/proc", f"{pid}/environ").read_bytes().split(b"\0")
             return f"FERROCRATE_HOME={home}".encode() in env
-        except OSError:
+        except (OSError, ValueError):
             return False
 
     def count_procs(pattern: str) -> int:
-        p = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True)
+        allowed = _ALLOWED_PGREP_PATTERNS.get(pattern)
+        if allowed is None:
+            raise ValueError(f"Unsupported pgrep pattern: {pattern!r}")
+        # The allowlist supplies a fixed pattern after the option terminator.
+        p = subprocess.run(["pgrep", "-f", "--", allowed], capture_output=True, text=True, shell=False)
         return sum(1 for pid in p.stdout.split() if mine(pid))
 
     def count_ports() -> int:
-        p = subprocess.run(["ss", "-ltnp"], capture_output=True, text=True)
+        p = subprocess.run(["ss", "-ltnp"], capture_output=True, text=True, shell=False)
         total = 0
         for line in p.stdout.splitlines()[1:]:
             pids = re.findall(r"pid=(\d+)", line)
@@ -392,7 +460,7 @@ def main() -> int:
     if not shutil.which("docker"):
         print("docker is required as the oracle", file=sys.stderr); return 2
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    rng = random.Random(args.seed)
+    rng = _SeqSelector(args.seed)
     deadline = None
     if args.soak:
         unit = args.soak[-1]

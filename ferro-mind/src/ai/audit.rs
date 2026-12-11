@@ -37,14 +37,7 @@ fn acquire_process_lock(path: &Path) -> Result<Option<File>, AuditError> {
         .write(true)
         .truncate(false)
         .open(lock_path)?;
-    // SAFETY: `lock` is an open regular file and remains alive until the
-    // caller finishes its append, so the kernel releases the advisory lock
-    // only after the complete record has been written and synced.
-    let result =
-        unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) };
-    if result != 0 {
-        return Err(AuditError::Io(std::io::Error::last_os_error()));
-    }
+    lock.lock()?;
     Ok(Some(lock))
 }
 
@@ -81,7 +74,7 @@ impl AuditLogger {
             actor: std::env::var("FERROCRATE_AUDIT_ACTOR")
                 .unwrap_or_else(|_| "ferrocrate-ai".to_string()),
             component: std::env::var("FERROCRATE_AUDIT_COMPONENT")
-                .unwrap_or_else(|_| default_component_name()),
+                .unwrap_or_else(|_| "ferrocrate".to_string()),
             process_id: process::id(),
             hostname: std::env::var("HOSTNAME").ok(),
             trace_id: trace.id.clone(),
@@ -134,16 +127,6 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-fn default_component_name() -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().to_string())
-        })
-        .unwrap_or_else(|| "ferrocrate".to_string())
 }
 
 fn parse_confidence(evidence: &BTreeMap<String, String>) -> Option<f64> {

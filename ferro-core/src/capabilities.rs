@@ -106,8 +106,7 @@ mod tests {
             return;
         }
 
-        let current_exe = std::env::current_exe().expect("current test executable");
-        let status = std::process::Command::new(current_exe)
+        let status = std::process::Command::new("/proc/self/exe")
             .env("FERRO_CAP_DROP_CHILD", "1")
             .arg("capabilities::tests::drop_all_caps_is_idempotent")
             .arg("--exact")

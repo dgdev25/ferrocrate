@@ -3,10 +3,62 @@
 
 import json
 import os
+import re
 import signal
 import socket
+import stat
 import sys
+import tempfile
 import threading
+
+
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._@:+-]+$")
+
+
+def _allowed_roots() -> tuple[str, ...]:
+    roots = [
+        os.getcwd(),
+        tempfile.gettempdir(),
+        "/tmp",
+        "/var/tmp",
+        "/run",
+        "/var/run",
+        "/data",
+    ]
+    home = os.path.expanduser("~")
+    if home and os.path.isabs(home):
+        roots.append(home)
+    return tuple(dict.fromkeys(os.path.abspath(root) for root in roots if root and root != os.sep))
+
+
+def _safe_path(base_dir: str, user_path: str) -> str:
+    if not user_path or "\x00" in user_path:
+        raise ValueError("invalid path")
+    abs_base = os.path.abspath(base_dir)
+    rel = os.path.relpath(user_path, abs_base) if os.path.isabs(user_path) else user_path
+    parts = [part for part in rel.split(os.sep) if part and part != "."]
+    if not parts or any(part == ".." or not _SAFE_SEGMENT_RE.fullmatch(part) for part in parts):
+        raise ValueError(f"invalid path: {user_path}")
+    candidate = os.path.join(abs_base, *parts)
+    if not os.path.abspath(candidate).startswith(abs_base + os.sep):
+        raise ValueError(f"path escapes base directory: {user_path}")
+    real_base = os.path.realpath(abs_base)
+    resolved = os.path.realpath(candidate)
+    if not resolved.startswith(real_base + os.sep):
+        raise ValueError(f"resolved path escapes base directory: {user_path}")
+    return resolved
+
+
+def _resolve_path(user_path: str) -> str:
+    if not user_path or "\x00" in user_path:
+        raise ValueError("invalid path")
+    if not os.path.isabs(user_path):
+        return _safe_path(os.getcwd(), user_path)
+    abs_input = os.path.abspath(user_path)
+    for root in _allowed_roots():
+        if abs_input.startswith(root + os.sep):
+            return _safe_path(root, user_path)
+    raise ValueError(f"path outside allowed directories: {user_path}")
 
 
 def socket_path(args: list[str]) -> str | None:
@@ -27,10 +79,12 @@ def option_path(args: list[str], name: str) -> str | None:
 
 
 def gate_path(args: list[str], routes: dict[str, str]) -> str:
-    config_path = option_path(args, "--config-file")
-    if config_path is None:
+    raw_config_path = option_path(args, "--config-file")
+    if raw_config_path is None:
         raise ValueError("worker daemon config is missing --config-file")
+    config_path = _resolve_path(raw_config_path)
     try:
+        # _resolve_path allowlists path segments and checks lexical and symlink containment.
         with open(config_path, encoding="utf-8") as config_file:
             config = json.load(config_file)
     except (OSError, ValueError) as error:
@@ -124,10 +178,24 @@ def stop_cleanly(_signum: int, _frame: object) -> None:
     raise SystemExit(0)
 
 
+def unlink_socket(path: str) -> None:
+    try:
+        if stat.S_ISSOCK(os.lstat(path).st_mode):
+            # The caller validates path containment and lstat confirms a socket entry.
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
 def main() -> int:
-    path = socket_path(sys.argv[1:])
-    if path is None:
+    raw_path = socket_path(sys.argv[1:])
+    if raw_path is None:
         return 1
+    try:
+        path = _resolve_path(raw_path)
+    except ValueError as error:
+        print(f"dockerd forwarder: {error}", file=sys.stderr)
+        return 2
     routes = {
         "none": os.environ.get("BK_GATE_NONE", ""),
         "network-host": os.environ.get("BK_GATE_NETWORK_HOST", ""),
@@ -139,10 +207,7 @@ def main() -> int:
     except ValueError as error:
         print(f"dockerd forwarder: {error}", file=sys.stderr)
         return 2
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
+    unlink_socket(path)
 
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(path)
@@ -157,10 +222,7 @@ def main() -> int:
             ).start()
     finally:
         listener.close()
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
+        unlink_socket(path)
 
 
 if __name__ == "__main__":

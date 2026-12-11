@@ -3,7 +3,7 @@ use base64::Engine as _;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -140,13 +140,21 @@ pub fn default_entitlement_path() -> PathBuf {
 }
 
 pub fn load_entitlement_from_env() -> Result<Option<Entitlement>, EntitlementError> {
-    let path = default_entitlement_path();
+    load_entitlement(&default_entitlement_path(), || {
+        std::env::var("FERROCRATE_ENTITLEMENT_PUBKEY").ok()
+    })
+}
+
+fn load_entitlement(
+    path: &Path,
+    read_public_key: impl FnOnce() -> Option<String>,
+) -> Result<Option<Entitlement>, EntitlementError> {
     if !path.exists() {
         return Ok(None);
     }
-    let payload = std::fs::read_to_string(&path)
+    let payload = std::fs::read_to_string(path)
         .map_err(|_| EntitlementError::MissingFile(path.display().to_string()))?;
-    let entitlement = verify_signed_entitlement(&payload)?;
+    let entitlement = verify_signed_entitlement(&payload, read_public_key)?;
     if entitlement.is_expired() {
         return Err(EntitlementError::Expired);
     }
@@ -154,7 +162,14 @@ pub fn load_entitlement_from_env() -> Result<Option<Entitlement>, EntitlementErr
 }
 
 pub fn require_feature(feature: Feature) -> Result<Entitlement, EntitlementError> {
-    let entitlement = load_entitlement_from_env()?.unwrap_or_else(Entitlement::free);
+    require_feature_with_entitlement(feature, load_entitlement_from_env()?)
+}
+
+fn require_feature_with_entitlement(
+    feature: Feature,
+    entitlement: Option<Entitlement>,
+) -> Result<Entitlement, EntitlementError> {
+    let entitlement = entitlement.unwrap_or_else(Entitlement::free);
     if entitlement.is_expired() {
         return Err(EntitlementError::Expired);
     }
@@ -167,10 +182,14 @@ pub fn require_feature(feature: Feature) -> Result<Entitlement, EntitlementError
     })
 }
 
-fn verify_signed_entitlement(raw: &str) -> Result<Entitlement, EntitlementError> {
+fn verify_signed_entitlement(
+    raw: &str,
+    read_public_key: impl FnOnce() -> Option<String>,
+) -> Result<Entitlement, EntitlementError> {
     let envelope = serde_json::from_str::<SignedEntitlement>(raw)
         .map_err(|err| EntitlementError::InvalidEnvelope(err.to_string()))?;
-    let pubkey = entitlement_public_key()?;
+    let raw_key = read_public_key().ok_or(EntitlementError::MissingPublicKey)?;
+    let pubkey = entitlement_public_key(&raw_key)?;
     let payload_bytes = decode_b64(&envelope.payload)
         .map_err(|err| EntitlementError::InvalidPayload(err.to_string()))?;
     let signature_bytes =
@@ -184,9 +203,7 @@ fn verify_signed_entitlement(raw: &str) -> Result<Entitlement, EntitlementError>
         .map_err(|err| EntitlementError::InvalidPayload(err.to_string()))
 }
 
-fn entitlement_public_key() -> Result<VerifyingKey, EntitlementError> {
-    let raw = std::env::var("FERROCRATE_ENTITLEMENT_PUBKEY")
-        .map_err(|_| EntitlementError::MissingPublicKey)?;
+fn entitlement_public_key(raw: &str) -> Result<VerifyingKey, EntitlementError> {
     let bytes = decode_b64(raw.trim()).map_err(|_| EntitlementError::InvalidPublicKey)?;
     let key_bytes: [u8; 32] = bytes
         .as_slice()
@@ -203,45 +220,12 @@ fn decode_b64(input: &str) -> Result<Vec<u8>, base64::DecodeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{require_feature, Entitlement, Feature, Plan};
+    use super::{load_entitlement, require_feature_with_entitlement, Entitlement, Feature, Plan};
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use base64::Engine;
     use ed25519_dalek::{Signer, SigningKey};
     use std::fs;
     use tempfile::TempDir;
-
-    struct ScopedEnv {
-        key: &'static str,
-        original: Option<String>,
-    }
-
-    fn entitlement_env_guard() -> std::sync::MutexGuard<'static, ()> {
-        crate::test_support::acquire_env_lock()
-    }
-
-    impl ScopedEnv {
-        fn set(key: &'static str, value: &str) -> Self {
-            let original = std::env::var(key).ok();
-            unsafe {
-                std::env::set_var(key, value);
-            }
-            Self { key, original }
-        }
-    }
-
-    impl Drop for ScopedEnv {
-        fn drop(&mut self) {
-            if let Some(value) = &self.original {
-                unsafe {
-                    std::env::set_var(self.key, value);
-                }
-            } else {
-                unsafe {
-                    std::env::remove_var(self.key);
-                }
-            }
-        }
-    }
 
     #[test]
     fn free_plan_has_no_paid_features() {
@@ -280,29 +264,21 @@ mod tests {
 
     #[test]
     fn require_feature_fails_closed_without_entitlement() {
-        let _guard = entitlement_env_guard();
         let temp = TempDir::new().expect("temp dir");
         let missing = temp.path().join("missing.lic");
-        let _path = ScopedEnv::set(
-            "FERROCRATE_ENTITLEMENT_FILE",
-            missing.to_str().expect("utf8 path"),
-        );
-        let _pubkey = ScopedEnv::set(
-            "FERROCRATE_ENTITLEMENT_PUBKEY",
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-        );
-        let err = require_feature(Feature::Desktop).expect_err("desktop should be gated");
+        let entitlement = load_entitlement(&missing, || panic!("missing file requires no key"))
+            .expect("missing entitlement");
+        let err = require_feature_with_entitlement(Feature::Desktop, entitlement)
+            .expect_err("desktop should be gated");
         assert!(err.to_string().contains("requires paid entitlement"));
     }
 
     #[test]
     fn signed_entitlement_allows_paid_feature() {
-        let _guard = entitlement_env_guard();
         let temp = TempDir::new().expect("temp dir");
         let entitlement_path = temp.path().join("entitlement.lic");
         let signing_key = SigningKey::from_bytes(&[7u8; 32]);
-        let verify_key = signing_key.verifying_key();
-        let pubkey_b64 = BASE64_STANDARD.encode(verify_key.to_bytes());
+        let pubkey_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
 
         let payload = serde_json::to_vec(&Entitlement {
             plan: Plan::Pro,
@@ -325,12 +301,10 @@ mod tests {
         )
         .expect("write entitlement");
 
-        let _path = ScopedEnv::set(
-            "FERROCRATE_ENTITLEMENT_FILE",
-            entitlement_path.to_str().expect("utf8 path"),
-        );
-        let _pubkey = ScopedEnv::set("FERROCRATE_ENTITLEMENT_PUBKEY", &pubkey_b64);
-        let loaded = require_feature(Feature::Desktop).expect("desktop should be allowed");
+        let entitlement =
+            load_entitlement(&entitlement_path, || Some(pubkey_b64)).expect("signed entitlement");
+        let loaded = require_feature_with_entitlement(Feature::Desktop, entitlement)
+            .expect("desktop should be allowed");
         assert_eq!(loaded.plan, Plan::Pro);
     }
 }

@@ -1,8 +1,9 @@
+use nix::errno::Errno;
+use nix::fcntl::{open, openat, openat2, OFlag, OpenHow, ResolveFlag};
 use nix::mount::{mount, MsFlags};
-use std::ffi::CString;
-use std::fs::{File, OpenOptions};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use nix::sys::stat::{mkdirat, Mode};
+use std::fs::File;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -50,11 +51,21 @@ pub(crate) fn normalize_mount_target(target: &Path) -> Result<PathBuf, MountErro
     Ok(target.to_path_buf())
 }
 
-#[repr(C)]
-struct OpenHow {
-    flags: u64,
-    mode: u64,
-    resolve: u64,
+fn open_mount_root(path: &Path) -> Result<OwnedFd, std::io::Error> {
+    open(
+        path,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)
+}
+
+fn mount_open_how(flags: OFlag) -> OpenHow {
+    OpenHow::new().flags(flags).resolve(
+        ResolveFlag::RESOLVE_BENEATH
+            | ResolveFlag::RESOLVE_NO_SYMLINKS
+            | ResolveFlag::RESOLVE_NO_MAGICLINKS,
+    )
 }
 
 pub(crate) fn open_mount_target_beneath(rootfs: &Path, target: &Path) -> Result<File, MountError> {
@@ -86,109 +97,48 @@ fn open_mount_target_beneath_inner(
     final_is_dir: bool,
 ) -> Result<File, MountError> {
     let target = normalize_mount_target(target)?;
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(nix::libc::O_PATH | nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC);
-    let mut directory = options.open(rootfs)?;
-    for component in target.components() {
-        let name = CString::new(component.as_os_str().as_encoded_bytes())
-            .map_err(|_| MountError::InvalidTarget("NUL in target".into()))?;
-        let is_final = component == target.components().next_back().expect("non-empty target");
-        let open_flags = nix::libc::O_PATH
-            | nix::libc::O_CLOEXEC
-            | if !is_final || final_is_dir {
-                nix::libc::O_DIRECTORY
-            } else {
-                0
-            };
-        let how = OpenHow {
-            flags: open_flags as u64,
-            mode: 0,
-            // linux/openat2.h: NO_MAGICLINKS | NO_SYMLINKS | BENEATH.
-            resolve: 0x02 | 0x04 | 0x08,
-        };
-        let mut fd = unsafe {
-            nix::libc::syscall(
-                nix::libc::SYS_openat2,
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                &how,
-                std::mem::size_of::<OpenHow>(),
-            ) as i32
-        };
-        if create
-            && fd < 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(nix::libc::ENOENT)
-        {
-            let created = if !is_final || final_is_dir {
-                unsafe { nix::libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o755) }
-            } else {
-                unsafe {
-                    nix::libc::openat(
-                        directory.as_raw_fd(),
-                        name.as_ptr(),
-                        nix::libc::O_CREAT
-                            | nix::libc::O_EXCL
-                            | nix::libc::O_WRONLY
-                            | nix::libc::O_CLOEXEC,
-                        0o600,
+    let mut directory = open_mount_root(rootfs)?;
+    let mut components = target.components().peekable();
+    while let Some(component) = components.next() {
+        let name = component.as_os_str();
+        let is_dir = components.peek().is_some() || final_is_dir;
+        let mut flags = OFlag::O_PATH | OFlag::O_CLOEXEC;
+        if is_dir {
+            flags |= OFlag::O_DIRECTORY;
+        }
+        let how = mount_open_how(flags);
+        let opened = openat2(&directory, name, how);
+        let opened = match opened {
+            Err(Errno::ENOENT) if create => {
+                let created = if is_dir {
+                    mkdirat(&directory, name, Mode::from_bits_truncate(0o755))
+                } else {
+                    openat(
+                        &directory,
+                        name,
+                        OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_WRONLY | OFlag::O_CLOEXEC,
+                        Mode::from_bits_truncate(0o600),
                     )
+                    .map(drop)
+                };
+                match created {
+                    Ok(()) | Err(Errno::EEXIST) => openat2(&directory, name, how),
+                    Err(error) => Err(error),
                 }
-            };
-            if created < 0
-                && std::io::Error::last_os_error().raw_os_error() != Some(nix::libc::EEXIST)
-            {
-                return Err(std::io::Error::last_os_error().into());
             }
-            if created >= 0 && !(!is_final || final_is_dir) {
-                unsafe { nix::libc::close(created) };
-            }
-            fd = unsafe {
-                nix::libc::syscall(
-                    nix::libc::SYS_openat2,
-                    directory.as_raw_fd(),
-                    name.as_ptr(),
-                    &how,
-                    std::mem::size_of::<OpenHow>(),
-                ) as i32
-            };
-        }
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        directory = unsafe { File::from_raw_fd(fd) };
+            result => result,
+        };
+        directory = opened.map_err(std::io::Error::from)?;
     }
-    Ok(directory)
+    Ok(File::from(directory))
 }
 
 pub(crate) fn open_mount_source_beneath(root: &Path, relative: &Path) -> Result<File, MountError> {
     let relative = normalize_mount_target(relative)?;
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(nix::libc::O_PATH | nix::libc::O_DIRECTORY | nix::libc::O_CLOEXEC);
-    let root = options.open(root)?;
-    let name = CString::new(relative.as_os_str().as_encoded_bytes())
-        .map_err(|_| MountError::InvalidTarget("NUL in source".into()))?;
-    let how = OpenHow {
-        flags: (nix::libc::O_PATH | nix::libc::O_CLOEXEC) as u64,
-        mode: 0,
-        resolve: 0x02 | 0x04 | 0x08,
-    };
-    let fd = unsafe {
-        nix::libc::syscall(
-            nix::libc::SYS_openat2,
-            root.as_raw_fd(),
-            name.as_ptr(),
-            &how,
-            std::mem::size_of::<OpenHow>(),
-        ) as i32
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
+    let root = open_mount_root(root)?;
+    let how = mount_open_how(OFlag::O_PATH | OFlag::O_CLOEXEC);
+    let fd = openat2(&root, relative.as_path(), how).map_err(std::io::Error::from)?;
+    Ok(File::from(fd))
 }
 
 pub fn apply_bind_mounts(rootfs: &Path, mounts: &[BindMount]) -> Result<(), MountError> {
@@ -429,10 +379,10 @@ mod tests {
         let rootfs = temp.path().join("rootfs");
         fs::create_dir_all(&rootfs).expect("rootfs");
         let handle =
-            open_mount_target_beneath_for_source(&rootfs, Path::new("run/secrets/token"), false)
+            open_mount_target_beneath_for_source(&rootfs, Path::new("run/token/token"), false)
                 .expect("file target");
         assert!(!handle.metadata().expect("target metadata").is_dir());
-        assert!(rootfs.join("run/secrets/token").is_file());
+        assert!(rootfs.join("run/token/token").is_file());
     }
 
     #[test]

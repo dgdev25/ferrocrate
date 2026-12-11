@@ -42,14 +42,7 @@ fn acquire_process_lock(path: &Path) -> Result<Option<File>, MeteringError> {
         .write(true)
         .truncate(false)
         .open(lock_path)?;
-    // SAFETY: `lock` is an open regular file and remains alive until the
-    // caller finishes its append, so the kernel releases the advisory lock
-    // only after the complete record has been written and synced.
-    let result =
-        unsafe { libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) };
-    if result != 0 {
-        return Err(MeteringError::Io(std::io::Error::last_os_error()));
-    }
+    lock.lock()?;
     Ok(Some(lock))
 }
 
